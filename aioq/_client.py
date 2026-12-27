@@ -26,6 +26,14 @@ def _check_limits(
         problem = f'delay a call by {delay}; at most {limits.max_delay}'
     elif limits.max_timeout is not None and spec.timeout > limits.max_timeout:
         problem = f'wait {spec.timeout} for a run; at most {limits.max_timeout}'
+    elif (
+        limits.max_retention is not None
+        and delay + spec.retry_for > limits.max_retention
+    ):
+        problem = (
+            f'keep a call for {delay + spec.retry_for}, its delay and `retry_for`; at '
+            f'most {limits.max_retention}'
+        )
     elif spec.max_attempts is not None and not limits.counts_deliveries:
         problem = 'count deliveries, which `max_attempts` needs'
 
@@ -91,8 +99,12 @@ class Client:
         Returns:
             The message that was sent.
 
+        Whatever the sender's own library raises, such as when the broker can't be
+        reached, is raised as it is.
+
         Raises:
             ArgumentsError: The arguments are nested too deeply to be read again.
+            SendError: The broker answered that it didn't take the message.
             UnknownQueueError: There's no sender for the task's queue.
             UnsupportedError: The queue's broker can't do what the call needs.
         """

@@ -20,8 +20,6 @@ _logger = logging.getLogger(__name__)
 
 _NO_LIMITS = _sender.Limits()
 
-_SETTLED = (_registry.Outcome.DONE, _registry.Outcome.FAILED)
-
 
 @dataclass(frozen=True, kw_only=True)
 class _Entry:
@@ -121,10 +119,10 @@ class Broker:
                 # what it sets in a `ContextVar` ends with it.
                 outcome = await asyncio.create_task(_call(handler, delivery))
             finally:
-                if outcome not in _SETTLED:
+                if not _registry.is_settled(outcome):
                     self._put_back(entry, timedelta(0))
 
-            if outcome not in _SETTLED and count >= max_deliveries:
+            if not _registry.is_settled(outcome) and count >= max_deliveries:
                 raise RuntimeError(
                     f'A message still has to be tried again after {count} deliveries. '
                     'The log says why.'
@@ -159,7 +157,7 @@ class Broker:
         except Exception:  # pylint: disable=broad-exception-caught
             _logger.exception('The handler raised, so the message will be tried again')
         finally:
-            if outcome not in _SETTLED:
+            if not _registry.is_settled(outcome):
                 self._put_back(entry, retry_wait)
             slots.release()
 

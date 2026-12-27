@@ -18,6 +18,11 @@ class Limits:
     max_delay: timedelta | None = None
     """The longest delay; zero if the broker can't delay a message."""
 
+    max_retention: timedelta | None = None
+    """How long the broker keeps a message, with room to spare for the last delivery.
+
+    After that it's dropped, and nobody is told."""
+
     max_bytes: int | None = None
     """The size of the largest message."""
 

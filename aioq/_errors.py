@@ -13,8 +13,23 @@ class DirectCallError(AioqError, RuntimeError):
     """A task was called directly, where direct calls aren't allowed."""
 
 
+class InvalidTokenError(AioqError):
+    """A caller's token isn't one that's accepted."""
+
+
 class NewerFormatError(AioqError):
     """A message was written by a version of aioq whose format this one can't read."""
+
+
+class SendError(AioqError):
+    """The broker answered that it didn't take a message."""
+
+    def __init__(self, message: str, *, may_be_queued: bool) -> None:
+        super().__init__(message)
+
+        self.may_be_queued = may_be_queued
+        """Whether the message may be queued all the same, such as after an error of the
+        broker's own.  Sending it again could then queue it twice."""
 
 
 class TooManyDeliveriesError(AioqError):

@@ -44,12 +44,21 @@ class Outcome(enum.Enum):
     """The call failed for good, and the app has been told.  Acknowledge the message."""
 
 
+def is_settled(outcome: object) -> bool:
+    """Whether a message is dealt with, so that it needn't be delivered again.
+
+    A driver asks this rather than comparing the outcome itself, so that a handler which
+    forgets to return one doesn't lose messages.
+    """
+    return outcome in (Outcome.DONE, Outcome.FAILED)
+
+
 type Handler = Callable[[Delivery], Awaitable[Outcome]]
 """What drivers give each delivery to: :meth:`Registry.handle`, or a function that wraps
 it to set something up for each run.
 
-A driver should have a message delivered again for anything but :attr:`Outcome.DONE` and
-:attr:`Outcome.FAILED`, including when the handler raises.
+A driver should have a message delivered again unless :func:`aioq.is_settled` says that
+it's dealt with, and when the handler raises.
 """
 
 

@@ -10,8 +10,17 @@ dependencies = ['pydantic (>=2.12)']
 # Keeps `poetry publish` from uploading: on PyPI, `aioq` is an unrelated project.
 classifiers = ['Private :: Do Not Upload']
 
+[project.optional-dependencies]
+cloud-tasks = ['httpx (>=0.28)']
+fastapi = ['fastapi (>=0.115)']
+google = ['cryptography', 'google-auth[requests] (>=2.40)', 'httpx (>=0.28)']
+
 [tool.poetry.group.dev.dependencies]
 black = '*'
+cryptography = '*'
+fastapi = '*'
+google-auth = { extras = ['requests'], version = '*' }
+httpx = '*'
 isort = { extras = ['colors'], version = '*' }
 mypy = '*'
 pylint = '*'
@@ -20,6 +29,7 @@ pytest-asyncio = '*'
 pytest-mock = '*'
 pytest-randomly = '*'
 pytest-timeout = '*'
+types-requests = '*'
 
 [build-system]
 requires = ['poetry-core>=2']
