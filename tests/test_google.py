@@ -334,7 +334,7 @@ class Test_make_token_getter:
     ) -> None:
         get_token = aioq.google.make_token_getter()
         credentials.gate.clear()
-        first, second = (asyncio.create_task(get_token()) for _ in range(2))
+        first, second = (asyncio.ensure_future(get_token()) for _ in range(2))
         await asyncio.sleep(0.01)
         first.cancel()
         await asyncio.sleep(0)
