@@ -336,6 +336,7 @@ class Test_Sender__send:
         [
             (httpx.Response(503), True),
             (httpx.ReadTimeout('Too slow.'), True),
+            (httpx.ConnectError('No route.'), False),
             (httpx.Response(404), False),
         ],
     )
@@ -346,3 +347,19 @@ class Test_Sender__send:
         with pytest.raises(aioq.SendError) as raised:
             await app.client.send(app.resize.bind('a'))
         assert raised.value.may_be_queued is may_be_queued
+
+    async def test__http_client(
+        self, app: App, mocker: pytest_mock.MockerFixture
+    ) -> None:
+        """It closes its own, and leaves open one that it was given to share."""
+        dispatch = aioq.Dispatch(
+            message_id='1', body=b'', due_at=None, timeout=timedelta(minutes=5)
+        )
+        for http_client in (app.http_client, None):
+            mocker.patch.object(httpx, 'AsyncClient', return_value=app.http_client)
+            async with aioq.pubsub.Sender(
+                _pubsub.TOPIC, get_token=_get_token, http_client=http_client
+            ) as sender:
+                await sender.send(dispatch)
+            assert app.http_client.is_closed is (http_client is None)
+        assert app.pubsub.waiting_count == 2

@@ -18,7 +18,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+from types import TracebackType
 from typing import Any
+from typing import Self
 
 type TokenGetter = Callable[[], Awaitable[str]]
 
@@ -33,7 +35,8 @@ can't be less."""
 _LONGEST_WAIT = timedelta(seconds=600)
 _SHORTEST_WAIT = timedelta(seconds=10)
 
-_PULL_TIMEOUT = httpx.Timeout(10.0, read=120.0)
+_REQUEST_TIMEOUT = 10.0
+_PULL_TIMEOUT = httpx.Timeout(_REQUEST_TIMEOUT, read=120.0)
 """A pull is held open for a while when there's nothing to deliver."""
 
 LIMITS = _sender.Limits(
@@ -161,7 +164,7 @@ async def _open_http_client(
     if http_client is not None:
         yield http_client
     else:
-        async with httpx.AsyncClient(timeout=10.0) as own_client:
+        async with httpx.AsyncClient(timeout=_REQUEST_TIMEOUT) as own_client:
             yield own_client
 
 
@@ -208,30 +211,66 @@ async def pull(
 
 
 class Sender:
-    """Puts messages on one topic."""
+    """Puts messages on one topic.
+
+    It's an async context manager, which closes its connections at the end.
+    """
 
     def __init__(
         self,
         topic: str,
         *,
         get_token: TokenGetter,
-        http_client: httpx.AsyncClient,
         limits: _sender.Limits = LIMITS,
+        http_client: httpx.AsyncClient | None = None,
         api_url: str = _API_URL,
     ) -> None:
+        """
+        Args:
+            topic: The topic, as ``projects/<project>/topics/<topic>``.
+            get_token: Gets an access token to call Pub/Sub with.  It's called for each
+                message, so it should keep the token until that's about to expire, as
+                :func:`aioq.google.make_token_getter` does.
+            limits: What the topic's subscription can do, if it isn't set up as by
+                default.
+            http_client: The client to call Pub/Sub with, if not one of its own.  Senders
+                can share one, and whoever made it closes it.
+            api_url: Another address for Pub/Sub, such as its emulator's.
+        """
         self._topic = topic
-        self._api = _Api(http_client, get_token, api_url)
         self._limits = limits
+        self._http_client = http_client or httpx.AsyncClient(timeout=_REQUEST_TIMEOUT)
+        self._owns_http_client = http_client is None
+        self._api = _Api(self._http_client, get_token, api_url)
 
     @property
     def limits(self) -> _sender.Limits:
         return self._limits
 
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        if self._owns_http_client:
+            await self._http_client.aclose()
+
     async def send(self, dispatch: _sender.Dispatch) -> None:
+        """
+        Raises:
+            SendError: Pub/Sub couldn't be reached, or answered with an error.
+        """
         message = {'data': base64.b64encode(dispatch.body).decode()}
         try:
             await self._api.call(f'{self._topic}:publish', {'messages': [message]})
         except _worker.TemporaryError as error:
-            raise _errors.SendError(str(error), may_be_queued=True) from error
+            raise _errors.SendError(
+                str(error),
+                may_be_queued=not isinstance(error.__cause__, httpx.ConnectError),
+            ) from error
         except _errors.BrokerError as error:
             raise _errors.SendError(str(error), may_be_queued=False) from error

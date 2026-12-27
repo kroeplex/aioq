@@ -160,15 +160,21 @@ class Sender:
     async def send(self, dispatch: _sender.Dispatch) -> None:
         """
         Raises:
-            SendError: Cloud Tasks answered with an error.
-            httpx.TransportError: Cloud Tasks couldn't be reached or didn't answer.  The
-                message may be queued all the same.
+            SendError: Cloud Tasks couldn't be reached, or answered with an error.
         """
-        response = await self._http_client.post(
-            self._tasks_url,
-            headers={'Authorization': f'Bearer {await self._get_token()}'},
-            json={'task': self._make_task(dispatch)},
-        )
+        headers = {'Authorization': f'Bearer {await self._get_token()}'}
+        try:
+            response = await self._http_client.post(
+                self._tasks_url,
+                headers=headers,
+                json={'task': self._make_task(dispatch)},
+            )
+        except httpx.TransportError as error:
+            raise _errors.SendError(
+                f'Failed to call Cloud Tasks: {error!r}',
+                may_be_queued=not isinstance(error, httpx.ConnectError),
+            ) from error
+
         if not response.is_success:
             raise _errors.SendError(
                 f'Cloud Tasks answered {response.status_code}: '
