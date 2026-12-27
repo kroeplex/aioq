@@ -3,8 +3,8 @@
 **Asyncio task queues for Python: define a task as a typed `async` function, and run it later, somewhere else.**
 
 > [!NOTE]
-> aioq is being designed, and there's nothing to install yet. The `aioq` package on PyPI is an
-> unrelated project.
+> aioq is being built, following [this design](docs/issues/0001.md). It isn't ready to use: so far it has
+> only an in-memory broker. The `aioq` package on PyPI is an unrelated project.
 
 The aim is a small library in which:
 

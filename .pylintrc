@@ -9,7 +9,10 @@ disable=
     missing-function-docstring,
     missing-module-docstring,
     too-many-arguments,
+    too-few-public-methods,
     too-many-instance-attributes,
+    too-many-positional-arguments,
+    too-many-public-methods,
     wrong-import-order,  # (isort's no_sections style sorts all imports together)
 enable=
     useless-suppression
