@@ -29,6 +29,7 @@ _CLOCK_SKEW_SECONDS = 10
 
 _DEFAULT_CERTS_SECONDS = 3600.0
 _EXPIRED_CERTS_GRACE_SECONDS = 3600.0
+_FETCH_TIMEOUT_SECONDS = 10.0
 _FETCH_AGAIN_AFTER_FAILURE_SECONDS = 5.0
 _FETCH_AGAIN_AFTER_SUCCESS_SECONDS = 60.0
 
@@ -49,10 +50,13 @@ class _SharedCall:
     def is_running(self) -> bool:
         return self._task is not None and not self._task.done()
 
-    async def __call__(self) -> None:
-        if self._task is None or not self.is_running:
+    def start(self) -> asyncio.Task[None]:
+        if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._func())
-        await asyncio.shield(self._task)
+        return self._task
+
+    async def __call__(self) -> None:
+        await asyncio.shield(self.start())
 
 
 class _TokenGetter:
@@ -61,14 +65,6 @@ class _TokenGetter:
         self._credentials: google.auth.credentials.Credentials | None = None
         self._refresh = _SharedCall(self._refresh_now)
 
-    async def _refresh_now(self) -> None:
-        # `google-auth` blocks, so what goes over the network does so in a thread.
-        if self._credentials is None:
-            self._credentials, _ = await asyncio.to_thread(
-                google.auth.default, scopes=self._scopes
-            )
-        await asyncio.to_thread(self._credentials.refresh, google_requests.Request())
-
     def _get_state(self) -> google.auth.credentials.TokenState:
         return (
             self._credentials.token_state
@@ -76,15 +72,28 @@ class _TokenGetter:
             else google.auth.credentials.TokenState.INVALID
         )
 
+    async def _refresh_now(self) -> None:
+        # `google-auth` blocks, so what goes over the network does so in a thread.
+        if self._credentials is None:
+            self._credentials, _ = await asyncio.to_thread(
+                google.auth.default, scopes=self._scopes
+            )
+        try:
+            await asyncio.to_thread(
+                self._credentials.refresh, google_requests.Request()
+            )
+        except google.auth.exceptions.GoogleAuthError:
+            if self._get_state() is google.auth.credentials.TokenState.INVALID:
+                raise
+            _logger.warning('Failed to refresh the access token', exc_info=True)
+
     async def __call__(self) -> str:
-        if self._get_state() is not google.auth.credentials.TokenState.FRESH:
-            try:
-                await self._refresh()
-            except google.auth.exceptions.GoogleAuthError:
-                # A token is refreshed some minutes before it expires.
-                if self._get_state() is google.auth.credentials.TokenState.INVALID:
-                    raise
-                _logger.warning('Failed to refresh the access token', exc_info=True)
+        state = self._get_state()
+        if state is google.auth.credentials.TokenState.INVALID:
+            await self._refresh()
+        elif state is google.auth.credentials.TokenState.STALE:
+            # It works for some minutes more, so nobody has to wait for the next one.
+            self._refresh.start()
 
         assert self._credentials is not None
         return str(self._credentials.token)
@@ -96,7 +105,8 @@ def make_token_getter(
     """Makes a function that gets an access token from the environment's credentials.
 
     Those are Google's Application Default Credentials.  They're looked up the first
-    time a token is needed, and refreshed when it's about to expire.
+    time a token is needed, and refreshed when it's about to expire.  Event loops that
+    run at the same time need a function each.
 
     The function raises :class:`google.auth.exceptions.GoogleAuthError` if there are no
     credentials, or if they can't be refreshed.
@@ -122,10 +132,7 @@ class _Certs:
             async with httpx.AsyncClient() as http_client:
                 yield http_client
 
-    async def _fetch_now(self) -> None:
-        # Failed fetches are limited too, or anyone could cause one with each request.
-        self._next_fetch_at = time.monotonic() + _FETCH_AGAIN_AFTER_FAILURE_SECONDS
-
+    async def _replace(self) -> None:
         async with self._open_http_client() as http_client:
             response = await http_client.get(_CERTS_URL)
         response.raise_for_status()
@@ -136,10 +143,24 @@ class _Certs:
         cache_control = response.headers.get('Cache-Control', '')
         max_age = re.search(r'max-age=(\d+)', cache_control)
         lifetime = float(max_age[1]) if max_age else _DEFAULT_CERTS_SECONDS
-        now = time.monotonic()
         self._certs = certs
-        self._expires_at = now + lifetime
-        self._next_fetch_at = now + _FETCH_AGAIN_AFTER_SUCCESS_SECONDS
+        self._expires_at = time.monotonic() + lifetime
+
+    async def _fetch_now(self) -> None:
+        # Failed fetches are limited too, or anyone could cause one with each request.
+        wait = _FETCH_AGAIN_AFTER_FAILURE_SECONDS
+        try:
+            async with asyncio.timeout(_FETCH_TIMEOUT_SECONDS):
+                await self._replace()
+            wait = _FETCH_AGAIN_AFTER_SUCCESS_SECONDS
+        except httpx.HTTPError, TimeoutError, ValueError:
+            _logger.warning("Failed to fetch Google's public keys", exc_info=True)
+        finally:
+            self._next_fetch_at = time.monotonic() + wait
+
+    @property
+    def _are_usable(self) -> bool:
+        return time.monotonic() <= self._expires_at + _EXPIRED_CERTS_GRACE_SECONDS
 
     async def get(self, key_id: str) -> Mapping[str, str]:
         """Returns the keys, which have the one asked for if Google has it.
@@ -147,15 +168,15 @@ class _Certs:
         Raises:
             ConnectionError: The keys can't be fetched, and there are none to use.
         """
-        needs_fetch = time.monotonic() > self._expires_at or key_id not in self._certs
+        is_known = key_id in self._certs and self._are_usable
+        needs_fetch = time.monotonic() > self._expires_at or not is_known
         may_fetch = self._fetch.is_running or time.monotonic() >= self._next_fetch_at
         if needs_fetch and may_fetch:
-            try:
-                await self._fetch()
-            except httpx.HTTPError, ValueError:
-                _logger.warning("Failed to fetch Google's public keys", exc_info=True)
+            fetching = self._fetch.start()
+            if not is_known:
+                await asyncio.shield(fetching)
 
-        if time.monotonic() > self._expires_at + _EXPIRED_CERTS_GRACE_SECONDS:
+        if not self._are_usable:
             raise ConnectionError("Google's public keys could not be fetched.")
         return self._certs
 
@@ -164,7 +185,8 @@ class IdTokenChecker:
     """Checks that a token is one that Google made for a service account.
 
     This is how Cloud Tasks and Pub/Sub say who they are.  Use it with
-    :func:`aioq.fastapi.make_bearer_auth`.
+    :func:`aioq.fastapi.make_bearer_auth`.  Event loops that run at the same time need
+    one each.
     """
 
     def __init__(

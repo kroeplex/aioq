@@ -1,6 +1,7 @@
 """Receives pushed messages in a FastAPI app.  Needs the ``fastapi`` extra."""
 
 import fastapi
+import fastapi.responses
 import http
 import logging
 from . import _errors
@@ -82,6 +83,7 @@ def make_router(
     async def receive(request: fastapi.Request) -> fastapi.Response:
         is_accepted = False
         outcome: object = None
+        refusal: fastapi.Response | None = None
         try:
             if auth is not None:
                 await auth(request)
@@ -89,11 +91,18 @@ def make_router(
             delivery = push_format.read(request.headers, await request.body())
             outcome = await handler(delivery)
         except Exception as error:  # pylint: disable=broad-exception-caught
+            # Nothing is raised from here.  The app's own exception handlers would choose
+            # another status code, which may tell the broker that the message is done.
             if isinstance(error, fastapi.HTTPException) and not is_accepted:
-                raise
-            # The app's own exception handlers would choose another status code, which
-            # may tell the broker that the message is done.
-            _logger.exception('Failed to handle a message, which will be tried again')
-        return fastapi.Response(status_code=push_format.get_status_code(outcome))
+                refusal = fastapi.responses.JSONResponse(
+                    {'detail': error.detail}, error.status_code, error.headers
+                )
+            else:
+                _logger.exception(
+                    'Failed to handle a message, which will be tried again'
+                )
+        return refusal or fastapi.Response(
+            status_code=push_format.get_status_code(outcome)
+        )
 
     return router

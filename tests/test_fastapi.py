@@ -35,7 +35,10 @@ class App:
 
         self.fastapi = fastapi.FastAPI(
             dependencies=[fastapi.Depends(make_context)],
-            exception_handlers={OSError: handle_error},
+            exception_handlers={
+                OSError: handle_error,
+                fastapi.HTTPException: handle_error,
+            },
         )
         self.fastapi.include_router(
             aioq.fastapi.make_router(

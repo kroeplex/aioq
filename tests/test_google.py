@@ -114,7 +114,43 @@ class Test_IdTokenChecker__keys:
 
         now.return_value = 1001.0
         await checker(issuer.make_token())
+        await asyncio.sleep(0.01)
         assert issuer.fetch_count == 2
+
+    async def test__fetched_behind_the_scenes(self, now: mock.Mock) -> None:
+        """Nobody waits for new keys whose own key is known."""
+        issuer = _tokens.Issuer()
+        checker = _make_checker(issuer)
+        await checker(issuer.make_token())
+
+        issuer.gate = asyncio.Event()
+        now.return_value = 1001.0
+        async with asyncio.timeout(1):
+            await checker(issuer.make_token())
+            await asyncio.sleep(0)
+            await checker(issuer.make_token())
+        assert issuer.fetch_count == 2
+        issuer.gate.set()
+
+    async def test__no_answer(
+        self, now: mock.Mock, mocker: pytest_mock.MockerFixture
+    ) -> None:
+        mocker.patch.object(aioq.google, '_FETCH_TIMEOUT_SECONDS', 0.05)
+        issuer = _tokens.Issuer()
+        issuer.gate = asyncio.Event()
+        checker = _make_checker(issuer)
+        checking = asyncio.create_task(checker(issuer.make_token()))
+        await asyncio.sleep(0.01)
+        now.return_value = 20.0
+        async with asyncio.timeout(1):
+            with pytest.raises(ConnectionError):
+                await checking
+
+        # The wait for the next fetch starts at the end of this one.
+        now.return_value = 24.0
+        with pytest.raises(ConnectionError):
+            await checker(issuer.make_token())
+        assert issuer.fetch_count == 1
 
     async def test__new_key(self, now: mock.Mock) -> None:
         issuer = _tokens.Issuer()
@@ -203,6 +239,7 @@ class Test_IdTokenChecker__keys:
         issuer.status_code = status_code
         now.return_value = 1000.0 + 3600.0
         await checker(issuer.make_token())
+        await asyncio.sleep(0.01)
         now.return_value += 10.0
         with pytest.raises(ConnectionError):
             await checker(issuer.make_token())
@@ -234,9 +271,12 @@ class FakeCredentials:
         self.token: str | None = None
         self.token_state = TokenState.INVALID
         self.can_refresh = True
+        self.gate = threading.Event()
+        self.gate.set()
 
     def refresh(self, request: object) -> None:
         assert request
+        assert self.gate.wait(3)
         assert threading.current_thread() is not threading.main_thread()
         self.refresh_count += 1
         if not self.can_refresh:
@@ -256,8 +296,22 @@ class Test_make_token_getter:
         get_token = aioq.google.make_token_getter()
         assert await get_token() == 'token-1'
         assert await get_token() == 'token-1'
+        assert credentials.refresh_count == 1
+
+    async def test__refreshed_behind_the_scenes(
+        self, credentials: FakeCredentials
+    ) -> None:
+        get_token = aioq.google.make_token_getter()
+        await get_token()
         credentials.token_state = TokenState.STALE
-        assert await get_token() == 'token-2'
+        credentials.gate.clear()
+        assert await get_token() == 'token-1'
+
+        credentials.gate.set()
+        async with asyncio.timeout(1):
+            while await get_token() == 'token-1':
+                await asyncio.sleep(0.001)
+        assert credentials.refresh_count == 2
 
     async def test__scopes(self, mocker: pytest_mock.MockerFixture) -> None:
         find = mocker.patch.object(
@@ -274,6 +328,19 @@ class Test_make_token_getter:
         tokens = await asyncio.gather(*(get_token() for _ in range(9)))
         assert set(tokens) == {'token-1'}
         assert credentials.refresh_count == 1
+
+    async def test__cancelled_caller_does_not_stop_a_refresh(
+        self, credentials: FakeCredentials
+    ) -> None:
+        get_token = aioq.google.make_token_getter()
+        credentials.gate.clear()
+        first, second = (asyncio.create_task(get_token()) for _ in range(2))
+        await asyncio.sleep(0.01)
+        first.cancel()
+        await asyncio.sleep(0)
+        credentials.gate.set()
+        assert await second == 'token-1'
+        assert first.cancelled()
 
     async def test__failed_refresh(self, credentials: FakeCredentials) -> None:
         get_token = aioq.google.make_token_getter()
@@ -294,7 +361,7 @@ class Test_make_token_getter:
         get_token = aioq.google.make_token_getter()
 
         async def get_some() -> set[str]:
-            credentials.token_state = TokenState.STALE
+            credentials.token_state = TokenState.INVALID
             return set(await asyncio.gather(*(get_token() for _ in range(3))))
 
         assert asyncio.run(get_some()) == {'token-1'}
