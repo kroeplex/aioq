@@ -21,4 +21,6 @@ def test_package__core_needs_only_pydantic() -> None:
     result = subprocess.run(
         [sys.executable, '-c', code], capture_output=True, check=True, text=True
     )
-    assert not {'fastapi', 'google', 'grpc', 'starlette'} & set(result.stdout.split())
+    assert not {'cryptography', 'fastapi', 'google', 'httpx', 'starlette'} & set(
+        result.stdout.split()
+    )

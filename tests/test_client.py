@@ -85,6 +85,7 @@ class Test_Client__send:
             (aioq.Limits(max_delay=timedelta(0)), 'delay'),
             (aioq.Limits(max_timeout=timedelta(minutes=1)), 'wait'),
             (aioq.Limits(counts_deliveries=False), 'max_attempts'),
+            (aioq.Limits(max_retention=timedelta(hours=6)), 'keep a call for'),
             (aioq.Limits(max_bytes=100), 'bytes'),
         ],
     )

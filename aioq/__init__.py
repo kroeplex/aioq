@@ -18,7 +18,9 @@ from ._errors import AioqError
 from ._errors import ArgumentsError
 from ._errors import DirectCallError
 from ._errors import GiveUp
+from ._errors import InvalidTokenError
 from ._errors import NewerFormatError
+from ._errors import SendError
 from ._errors import TooManyDeliveriesError
 from ._errors import UnknownQueueError
 from ._errors import UnknownTaskError
@@ -26,6 +28,7 @@ from ._errors import UnreadableMessageError
 from ._errors import UnsupportedError
 from ._message import Message
 from ._message import load_message
+from ._push import PushFormat
 from ._queue import Queue
 from ._registry import Delivery
 from ._registry import Failure
@@ -33,6 +36,7 @@ from ._registry import FailureHandler
 from ._registry import Handler
 from ._registry import Outcome
 from ._registry import Registry
+from ._registry import is_settled
 from ._registry import log_failure
 from ._router import Router
 from ._sender import Dispatch
@@ -56,13 +60,16 @@ __all__ = [
     'FailureHandler',
     'GiveUp',
     'Handler',
+    'InvalidTokenError',
     'Limits',
     'Message',
     'NewerFormatError',
     'Outcome',
+    'PushFormat',
     'Queue',
     'Registry',
     'Router',
+    'SendError',
     'Sender',
     'TaskCall',
     'TaskFunc',
@@ -74,6 +81,7 @@ __all__ = [
     'UnsupportedError',
     'allow_direct_calls',
     'current_attempt',
+    'is_settled',
     'load_message',
     'log_failure',
     'set_direct_calls_allowed',
