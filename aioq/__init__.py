@@ -16,6 +16,7 @@ from ._attempt import current_attempt
 from ._client import Client
 from ._errors import AioqError
 from ._errors import ArgumentsError
+from ._errors import BrokerError
 from ._errors import DirectCallError
 from ._errors import GiveUp
 from ._errors import InvalidTokenError
@@ -42,6 +43,7 @@ from ._router import Router
 from ._sender import Dispatch
 from ._sender import Limits
 from ._sender import Sender
+from ._signals import stop_on_signals
 from ._task import TaskCall
 from ._task import TaskFunc
 from ._task import TaskSpec
@@ -52,6 +54,7 @@ __all__ = [
     'AioqError',
     'ArgumentsError',
     'Attempt',
+    'BrokerError',
     'Client',
     'Delivery',
     'DirectCallError',
@@ -85,4 +88,5 @@ __all__ = [
     'load_message',
     'log_failure',
     'set_direct_calls_allowed',
+    'stop_on_signals',
 ]

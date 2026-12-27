@@ -1621,8 +1621,9 @@ zstd = ["backports-zstd (>=1.0.0) ; python_version < \"3.14\""]
 cloud-tasks = ["httpx"]
 fastapi = ["fastapi"]
 google = ["cryptography", "google-auth", "httpx"]
+pubsub = ["httpx"]
 
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.14,<4"
-content-hash = "b1d7f2d6c7acc4291fca0a383952ab55b766fdc0c719ee8721809b78f2408933"
+content-hash = "9ff84da9ae1f7f6f86604344fee4c9345fc3dc0735780911939a880d2f9630cb"

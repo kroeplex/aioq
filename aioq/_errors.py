@@ -9,6 +9,13 @@ class ArgumentsError(AioqError, ValueError):
     """
 
 
+class BrokerError(AioqError):
+    """The broker refused something, and trying again wouldn't help.
+
+    Such as when a name is wrong, or a permission is missing.
+    """
+
+
 class DirectCallError(AioqError, RuntimeError):
     """A task was called directly, where direct calls aren't allowed."""
 
