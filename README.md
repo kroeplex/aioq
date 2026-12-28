@@ -4,8 +4,8 @@
 
 > [!NOTE]
 > aioq is being built, following [this design](docs/issues/0001.md), and isn't ready to use. So far it
-> has an in-memory broker, and one for Google Cloud Tasks that hasn't been tried against the real thing.
-> The `aioq` package on PyPI is an unrelated project.
+> has an in-memory broker, one for Google Cloud Tasks and one for pulling from Google Pub/Sub. The last
+> two haven't been tried against the real thing. The `aioq` package on PyPI is an unrelated project.
 
 The aim is a small library in which:
 
