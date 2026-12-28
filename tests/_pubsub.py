@@ -5,6 +5,7 @@ import base64
 import httpx
 import json
 import time
+import weakref
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import datetime
@@ -42,6 +43,7 @@ class FakePubSub:
         self.fail_next: dict[str, list[httpx.Response]] = {}
         self.hold_pulls_for = 0.2
         self.requests: set[asyncio.Task[httpx.Response]] = set()
+        self._hung_up: weakref.WeakSet[asyncio.Task[httpx.Response]] = weakref.WeakSet()
         self.delays: dict[str, float | list[float]] = {}
         """How long to take over each method: always, or for the next few requests."""
         self.delivered_count = 0
@@ -81,7 +83,11 @@ class FakePubSub:
         assert body['maxMessages'] > 0
         give_up_at = time.monotonic() + self.hold_pulls_for
         received = self._take(body['maxMessages'])
-        while not received and time.monotonic() < give_up_at:
+        while (
+            not received
+            and time.monotonic() < give_up_at
+            and asyncio.current_task() not in self._hung_up
+        ):
             await asyncio.sleep(0.001)
             received = self._take(body['maxMessages'])
         return {'receivedMessages': received} if received else {}
@@ -113,11 +119,20 @@ class FakePubSub:
         return {}
 
     async def _handle(self, request: httpx.Request) -> httpx.Response:
-        """Serves a request to its end, even if whoever sent it hangs up."""
+        """Serves a request to its end, even if whoever sent it hangs up.
+
+        Only a pull that's still waiting for messages ends then.  Otherwise it would take
+        the next one, for nobody.
+        """
         serving = asyncio.create_task(self._serve(request))
         self.requests.add(serving)
         serving.add_done_callback(self.requests.discard)
-        return await asyncio.shield(serving)
+        try:
+            response = await asyncio.shield(serving)
+        except asyncio.CancelledError:
+            self._hung_up.add(serving)
+            raise
+        return response
 
     async def _serve(self, request: httpx.Request) -> httpx.Response:
         assert request.headers['Authorization'] == 'Bearer access-token'
