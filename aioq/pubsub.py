@@ -8,13 +8,14 @@ import grpc.aio
 import httpx
 import logging
 import math
+import urllib.parse
+from . import _access
 from . import _errors
 from . import _http
 from . import _registry
 from . import _sender
 from . import _worker
 from collections.abc import AsyncIterator
-from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -22,27 +23,24 @@ from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 from google import pubsub_v1
-from google.api_core import exceptions as google_exceptions
-from google.pubsub_v1.services.subscriber.transports import (
-    SubscriberGrpcAsyncIOTransport as _SubscriberTransport,
-)
 from types import TracebackType
 from typing import Any
 from typing import Self
 from typing import cast
-
-type TokenGetter = Callable[[], Awaitable[str]]
 
 _logger = logging.getLogger(__name__)
 
 _API_URL = 'https://pubsub.googleapis.com/v1'
 _HOST = 'pubsub.googleapis.com:443'
 
-_CHANNEL_OPTIONS = [
+CHANNEL_OPTIONS = [
+    ('grpc.http2.ping_timeout_ms', 5_000),
     ('grpc.keepalive_time_ms', 30_000),
     ('grpc.max_receive_message_length', -1),
+    ('grpc.max_reconnect_backoff_ms', 10_000),
 ]
-"""As Google's own client has them.  A dead connection is noticed even while waiting."""
+"""What the worker needs of its gRPC channel.  It has to notice a dead connection while the
+messages that it holds are still its own, and to take messages of any size."""
 
 _LEASE = timedelta(seconds=60)
 _RENEW_EVERY = timedelta(seconds=20)
@@ -73,18 +71,8 @@ LIMITS = _sender.Limits(
 a dead-letter topic, and it can be told to keep messages for up to 31 days."""
 
 
-async def _get_token(get_token: TokenGetter) -> str:
-    try:
-        token = await get_token()
-    except Exception as error:
-        raise _worker.TemporaryError(
-            f'Failed to get an access token: {error!r}', may_have_arrived=False
-        ) from error
-    return token
-
-
-class _TimeoutError(_worker.TemporaryError):
-    """Pub/Sub was asked, and didn't answer in time."""
+class _NoAnswerError(_worker.TemporaryError):
+    """Pub/Sub was asked, and didn't answer for as long as it was given."""
 
 
 class _Subscription:
@@ -92,23 +80,39 @@ class _Subscription:
 
     Unlike its REST API, that lets it know when a pull is cut off.  It would otherwise
     give the next messages to a pull that nobody listens to.
+
+    This leaves out Google's own client, which can log every call with its token, and
+    then doesn't cut off a pull either.
     """
 
     def __init__(
         self,
         channel: grpc.aio.Channel,
-        get_token: TokenGetter,
+        get_token: _access.TokenGetter,
         path: str,
     ) -> None:
+        def get_method(
+            name: str, request: Any, deserialize: Callable[[bytes], Any]
+        ) -> Any:
+            return channel.unary_unary(
+                f'/google.pubsub.v1.Subscriber/{name}',
+                request_serializer=request.serialize,
+                response_deserializer=deserialize,
+            )
+
         self._get_token = get_token
         self._path = path
-        self._client = pubsub_v1.SubscriberAsyncClient(
-            transport=_SubscriberTransport(channel=channel)
+        self._pull = get_method(
+            'Pull', pubsub_v1.PullRequest, pubsub_v1.PullResponse.deserialize
+        )
+        self._acknowledge = get_method(
+            'Acknowledge', pubsub_v1.AcknowledgeRequest, bytes
+        )
+        self._modify_ack_deadline = get_method(
+            'ModifyAckDeadline', pubsub_v1.ModifyAckDeadlineRequest, bytes
         )
 
-    async def _call(
-        self, method: Callable[..., Awaitable[Any]], timeout: float, **request: object
-    ) -> Any:
+    async def _call(self, method: Any, request: object, timeout: float) -> Any:
         """
         Raises:
             BrokerError: Pub/Sub answered with an error that trying again won't help.
@@ -117,26 +121,26 @@ class _Subscription:
         is_sending = False
         try:
             async with asyncio.timeout(timeout):
-                token = await _get_token(self._get_token)
+                headers = await _access.get_headers(self._get_token)
                 is_sending = True
+                # Google asks for the second one, to route the call by.
+                path = urllib.parse.quote(self._path, safe='')
+                routing = {'x-goog-request-params': f'subscription={path}'}
                 answer = await method(
-                    subscription=self._path,
-                    **request,
-                    metadata=[('authorization', f'Bearer {token}')],
-                    retry=None,
-                    timeout=timeout,
+                    request, metadata=[*headers.items(), *routing.items()]
                 )
-        except (TimeoutError, google_exceptions.DeadlineExceeded) as error:
-            message = f'Pub/Sub took longer than {timeout} s.'
-            if is_sending:
-                raise _TimeoutError(message, may_have_arrived=True) from error
-            raise _worker.TemporaryError(message, may_have_arrived=False) from error
-        except google_exceptions.GoogleAPICallError as error:
-            if error.grpc_status_code in _PERMANENT_ERRORS:
-                raise _errors.BrokerError(f'Pub/Sub refused: {error}') from error
-            raise _worker.TemporaryError(
-                f'Failed to call Pub/Sub: {error}', may_have_arrived=True
+        except _access.NoTokenError as error:
+            raise _worker.TemporaryError(str(error), may_have_arrived=False) from error
+        except TimeoutError as error:
+            error_type = _NoAnswerError if is_sending else _worker.TemporaryError
+            raise error_type(
+                f'Pub/Sub took longer than {timeout} s.', may_have_arrived=is_sending
             ) from error
+        except grpc.aio.AioRpcError as error:
+            message = f'Pub/Sub answered {error.code().name}: {error.details()}'
+            if error.code() in _PERMANENT_ERRORS:
+                raise _errors.BrokerError(message) from error
+            raise _worker.TemporaryError(message, may_have_arrived=True) from error
         except asyncio.CancelledError as error:
             if not _worker.is_cancelled_from_within():
                 raise
@@ -149,24 +153,28 @@ class _Subscription:
     async def pull(self, max_messages: int) -> Sequence[pubsub_v1.ReceivedMessage]:
         received: Sequence[pubsub_v1.ReceivedMessage] = ()
         try:
-            answer = await self._call(
-                self._client.pull, _PULL_TIMEOUT, max_messages=max_messages
+            request = pubsub_v1.PullRequest(
+                subscription=self._path, max_messages=max_messages
             )
+            answer = await self._call(self._pull, request, _PULL_TIMEOUT)
             received = answer.received_messages
-        except _TimeoutError:
+        except _NoAnswerError:
             _logger.info('Pub/Sub had no messages for %s s', _PULL_TIMEOUT)
         return received
 
     async def acknowledge(self, ack_id: str) -> None:
-        await self._call(self._client.acknowledge, _CALL_TIMEOUT, ack_ids=[ack_id])
+        request = pubsub_v1.AcknowledgeRequest(
+            subscription=self._path, ack_ids=[ack_id]
+        )
+        await self._call(self._acknowledge, request, _CALL_TIMEOUT)
 
     async def set_deadline(self, ack_id: str, wait: timedelta) -> None:
-        await self._call(
-            self._client.modify_ack_deadline,
-            _CALL_TIMEOUT,
+        request = pubsub_v1.ModifyAckDeadlineRequest(
+            subscription=self._path,
             ack_ids=[ack_id],
             ack_deadline_seconds=math.ceil(wait.total_seconds()),
         )
+        await self._call(self._modify_ack_deadline, request, _CALL_TIMEOUT)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -227,7 +235,7 @@ async def _open_channel(
         yield channel
     else:
         async with grpc.aio.secure_channel(
-            _HOST, grpc.ssl_channel_credentials(), options=_CHANNEL_OPTIONS
+            _HOST, grpc.ssl_channel_credentials(), options=CHANNEL_OPTIONS
         ) as own_channel:
             yield own_channel
 
@@ -236,7 +244,7 @@ async def pull(
     handler: _registry.Handler,
     subscription: str,
     *,
-    get_token: TokenGetter,
+    get_token: _access.TokenGetter,
     stop: asyncio.Event,
     max_concurrent: int,
     drain_timeout: timedelta = timedelta(seconds=20),
@@ -264,8 +272,9 @@ async def pull(
         stop: Set it to stop, such as with :func:`aioq.stop_on_signals`.
         max_concurrent: How many tasks may run at once.
         drain_timeout: How long tasks may take to finish after ``stop``.
-        channel: The gRPC channel to call Pub/Sub on, if not one of its own.  For its
-            emulator, that's ``grpc.aio.insecure_channel('localhost:8085')``.
+        channel: The gRPC channel to call Pub/Sub on, if not one of its own.  Open it with
+            :data:`CHANNEL_OPTIONS`.  For Google's emulator, that's
+            ``grpc.aio.insecure_channel('localhost:8085', CHANNEL_OPTIONS)``.
 
     Raises:
         BrokerError: Pub/Sub refused to give any messages.  What was running has
@@ -291,7 +300,7 @@ class Sender:
         self,
         topic: str,
         *,
-        get_token: TokenGetter,
+        get_token: _access.TokenGetter,
         limits: _sender.Limits = LIMITS,
         http_client: httpx.AsyncClient | None = None,
         api_url: str = _API_URL,
@@ -305,7 +314,8 @@ class Sender:
             limits: What the topic's subscription can do, if it isn't set up as by
                 default.
             http_client: The client to call Pub/Sub with, if not one of its own.  Senders
-                can share one, and whoever made it closes it.
+                can share one, and whoever made it closes it.  Sending is given up after
+                10 seconds, whatever the client allows.
             api_url: Another address for Pub/Sub, such as its emulator's.
         """
         self._url = f'{api_url}/{topic}:publish'

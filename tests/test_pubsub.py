@@ -7,6 +7,7 @@ import grpc
 import grpc.aio
 import httpx
 import inspect
+import logging
 import os
 import pytest
 import pytest_mock
@@ -20,6 +21,7 @@ from aioq import _worker
 from collections import Counter
 from collections.abc import AsyncIterator
 from datetime import timedelta
+from typing import cast
 from unittest import mock
 
 IMAGES = aioq.Queue('images')
@@ -65,6 +67,7 @@ class App:
         self.token_gate = asyncio.Event()
         self.token_gate.set()
         self.token_count = 0
+        self.token: str | None = 'access-token'
         self.when_cancelled = 'ends'
 
         router = aioq.Router(IMAGES)
@@ -111,7 +114,7 @@ class App:
             raise
         if self.token_error is not None:
             raise self.token_error
-        return await _get_token()
+        return cast(str, self.token)
 
     async def pull(
         self,
@@ -120,6 +123,7 @@ class App:
         handler: aioq.Handler | None = None,
         max_concurrent: int = 10,
         drain_timeout: timedelta = timedelta(seconds=2),
+        channel: grpc.aio.Channel | None = None,
     ) -> None:
         await aioq.pubsub.pull(
             handler or self.registry.handle,
@@ -128,7 +132,7 @@ class App:
             stop=stop or self.stop,
             max_concurrent=max_concurrent,
             drain_timeout=drain_timeout,
-            channel=self.pubsub.channel,
+            channel=channel or self.pubsub.channel,
         )
 
     @contextlib.asynccontextmanager
@@ -253,6 +257,20 @@ class Test_pull:
             await _wait_until(lambda: not app.pubsub.waiting_count)
         assert app.started == app.finished == ['gated', 'next']
 
+    @pytest.mark.parametrize('token', ['secret-token\n', '', None])
+    async def test__no_token_after_all(
+        self, app: App, caplog: pytest.LogCaptureFixture, token: str | None
+    ) -> None:
+        """Such as one read from a file with its line break.  It doesn't get logged."""
+        await app.client.send(app.resize.bind('a'))
+        app.token = token
+        async with app.pulling():
+            await _wait_until(lambda: app.token_count >= 4)
+            app.token = 'access-token'
+            await _wait_until(lambda: app.finished == ['a'])
+        assert 'something that is not a token' in caplog.text
+        assert 'secret' not in caplog.text
+
     async def test__token_never_comes(
         self,
         app: App,
@@ -314,9 +332,8 @@ class Test_pull:
         caplog: pytest.LogCaptureFixture,
         mocker: pytest_mock.MockerFixture,
     ) -> None:
-        """That isn't an error, however Pub/Sub puts it."""
+        """That isn't an error."""
         mocker.patch.object(aioq.pubsub, '_PULL_TIMEOUT', 0.05)
-        app.pubsub.failures = [grpc.StatusCode.DEADLINE_EXCEEDED]
         async with app.pulling():
             await _wait_until(lambda: len(app.pubsub.get_calls('pull')) == 3)
             await app.client.send(app.resize.bind('a'))
@@ -329,18 +346,61 @@ class Test_pull:
         open_channel = mocker.patch.object(
             grpc.aio, 'secure_channel', return_value=app.pubsub.channel
         )
-        app.stop.set()
+        app.pubsub.put(b'')
+        handler = mock.AsyncMock(side_effect=lambda _: app.stop.set())
         await aioq.pubsub.pull(
-            app.registry.handle,
+            handler,
             _pubsub.SUBSCRIPTION,
             get_token=_get_token,
             stop=app.stop,
             max_concurrent=1,
         )
-        assert open_channel.call_args.args[0] == 'pubsub.googleapis.com:443'
+        handler.assert_awaited_once()
+        host, credentials = open_channel.call_args.args
+        assert host == 'pubsub.googleapis.com:443'
+        assert isinstance(credentials, grpc.ChannelCredentials)
+        assert open_channel.call_args.kwargs == {'options': aioq.pubsub.CHANNEL_OPTIONS}
         with pytest.raises(grpc.aio.UsageError, match='closed'):
-            app.pubsub.channel.unary_unary('/a/b')
             await app.pubsub.channel.channel_ready()
+
+    async def test__large_message(self, app: App) -> None:
+        """gRPC takes 4 MB unless it's told otherwise."""
+        sizes = []
+
+        async def handle(delivery: aioq.Delivery) -> aioq.Outcome:
+            sizes.append(len(delivery.body))
+            app.stop.set()
+            return aioq.Outcome.DONE
+
+        app.pubsub.put(b'x' * 9_000_000)
+        await app.pull(handler=handle)
+        assert sizes == [9_000_000]
+
+    async def test__connection_goes_dead(self, app: App) -> None:
+        """That's noticed in time to acknowledge a task that ran meanwhile."""
+        options = dict(aioq.pubsub.CHANNEL_OPTIONS)
+        assert options['grpc.keepalive_time_ms'] == 30_000
+        assert options['grpc.http2.ping_timeout_ms'] == 5_000
+        options['grpc.keepalive_time_ms'] = 200
+        options['grpc.http2.ping_timeout_ms'] = 100
+
+        await app.client.send(app.resize.bind('gated'))
+        async with _pubsub.SilentProxy(app.pubsub.port) as proxy:
+            address = f'localhost:{proxy.port}'
+            async with grpc.aio.insecure_channel(
+                address, [*options.items()]
+            ) as channel:
+                worker = asyncio.create_task(app.pull(channel=channel))
+                await _wait_until(lambda: app.pubsub.get_calls('modify_ack_deadline'))
+                await asyncio.sleep(0.01)
+                proxy.go_silent()
+                app.gate.set()
+                async with asyncio.timeout(2):
+                    await _wait_until(lambda: not app.pubsub.waiting_count)
+                app.stop.set()
+                await worker
+            assert proxy.connection_count > 1
+        assert app.finished == ['gated']
 
     async def test__nothing_to_run_at_once(self, app: App) -> None:
         with pytest.raises(ValueError, match='at least 1'):
@@ -402,12 +462,13 @@ class Test_pull:
             grpc.StatusCode.UNAUTHENTICATED,
             grpc.StatusCode.CANCELLED,
             grpc.StatusCode.ABORTED,
+            grpc.StatusCode.DEADLINE_EXCEEDED,
         ]
         started_at = time.monotonic()
         async with app.pulling():
             await _wait_until(lambda: not app.pubsub.waiting_count)
-        assert re.findall(r'again in (\S+) s', caplog.text) == ['0.1'] + ['0.2'] * 6
-        assert time.monotonic() - started_at >= 1.3
+        assert re.findall(r'again in (\S+) s', caplog.text) == ['0.1'] + ['0.2'] * 7
+        assert time.monotonic() - started_at >= 1.5
 
     async def test__set_up_wrongly(self, app: App) -> None:
         """Trying again wouldn't help, and whoever runs the worker has to hear of it."""
@@ -514,8 +575,13 @@ class Test_pull__stop:
         async with asyncio.timeout(0.5):
             await worker
 
-    async def test__takes_nothing_with_it(self, app: App) -> None:
+    async def test__takes_nothing_with_it(
+        self, app: App, caplog: pytest.LogCaptureFixture
+    ) -> None:
         """Its last pull ends too, or that would take the next message, for nobody."""
+        caplog.set_level(
+            logging.DEBUG
+        )  # Google's own client would then get in the way.
         app.pubsub.hold_pulls_for = 2.0
         worker = asyncio.create_task(app.pull())
         await _wait_until(lambda: app.pubsub.get_calls('pull'))
@@ -525,6 +591,7 @@ class Test_pull__stop:
         app.pubsub.put(b'')
         await asyncio.sleep(0.05)
         assert not app.pubsub.delivered_count
+        assert 'access-token' not in caplog.text
 
     async def test__does_not_wait_after_an_error(
         self, app: App, mocker: pytest_mock.MockerFixture
@@ -738,7 +805,9 @@ class Test_Sender__send:
             (httpx.ReadTimeout('Too slow.'), True),
             (httpx.ConnectError('No route.'), False),
             (httpx.ConnectTimeout('No route.'), False),
+            (httpx.Response(408), True),
             (httpx.Response(429), False),
+            (httpx.Response(499), True),
             (httpx.Response(404), False),
         ],
     )
@@ -769,6 +838,13 @@ class Test_Sender__send:
         with pytest.raises(aioq.SendError, match='No metadata server') as raised:
             await app.client.send(app.resize.bind('a'))
         assert not raised.value.may_be_queued
+
+    async def test__no_token_after_all(self, app: App) -> None:
+        app.token = 'secret-token\n'
+        with pytest.raises(aioq.SendError, match='not a token') as raised:
+            await app.client.send(app.resize.bind('a'))
+        assert not raised.value.may_be_queued
+        assert 'secret' not in str(raised.value)
 
     async def test__http_client(
         self, app: App, mocker: pytest_mock.MockerFixture

@@ -22,8 +22,10 @@ _SHORTEST_PULL = 0.1
 
 _RENEW_AGAIN_AFTER_ERROR = 1.0
 
-_SETTLE_FOR = 30.0
-"""How long to keep telling the broker how a run ended, if that fails."""
+_SETTLE_FOR = 50.0
+"""How long to keep telling the broker how a run ended, if that fails.  That's most of the
+time that it keeps a message for this worker, since a dead connection isn't noticed at
+once."""
 
 _LAST_STEPS_TIMEOUT = 4.0
 _CUT_OFF_TIMEOUT = 1.0

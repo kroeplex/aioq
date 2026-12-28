@@ -2,6 +2,7 @@
 
 # pylint: disable=no-member  # Of protobuf's generated modules.
 
+import aioq.pubsub
 import asyncio
 import base64
 import grpc
@@ -43,6 +44,7 @@ class FakePubSub:
     """
 
     channel: grpc.aio.Channel
+    port: int
     _server: grpc.aio.Server
 
     def __init__(self) -> None:
@@ -83,7 +85,9 @@ class FakePubSub:
                 self._handle_modify, pubsub_v1.ModifyAckDeadlineRequest, empty
             ),
         }
-        self._server = grpc.aio.server()
+        self._server = grpc.aio.server(
+            options=[('grpc.max_receive_message_length', -1)]
+        )
         self._server.add_generic_rpc_handlers(
             [
                 grpc.method_handlers_generic_handler(
@@ -91,9 +95,11 @@ class FakePubSub:
                 )
             ]
         )
-        port = self._server.add_insecure_port('localhost:0')
+        self.port = self._server.add_insecure_port('localhost:0')
         await self._server.start()
-        self.channel = grpc.aio.insecure_channel(f'localhost:{port}')
+        self.channel = grpc.aio.insecure_channel(
+            f'localhost:{self.port}', aioq.pubsub.CHANNEL_OPTIONS
+        )
         return self
 
     async def __aexit__(
@@ -121,6 +127,8 @@ class FakePubSub:
         """Does what's the same for every method, which includes failing."""
         metadata = dict(context.invocation_metadata() or ())
         assert metadata['authorization'] == 'Bearer access-token'
+        encoded = SUBSCRIPTION.replace('/', '%2F')
+        assert metadata['x-goog-request-params'] == f'subscription={encoded}'
         assert request.subscription == SUBSCRIPTION
         self.calls.append((method, request))
 
@@ -233,3 +241,60 @@ class FakePubSub:
         """Lets every message be delivered again, as if its deadline had passed."""
         for stored in self._messages.values():
             stored.available_at = 0.0
+
+
+class SilentProxy:
+    """Stands between the worker and the server, and can let its connections go dead.
+
+    Nobody is told, as when a machine in between goes away.  New ones work.
+    """
+
+    port: int
+    _server: asyncio.Server
+
+    def __init__(self, target_port: int) -> None:
+        self._target_port = target_port
+        self._dead: set[int] = set()
+        self._connections: list[asyncio.StreamWriter] = []
+        self._copies: list[asyncio.Task[None]] = []
+
+    @property
+    def connection_count(self) -> int:
+        return len(self._connections) // 2
+
+    def go_silent(self) -> None:
+        self._dead = set(range(self.connection_count))
+
+    async def _copy(
+        self, number: int, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        while data := await reader.read(65536):
+            if number not in self._dead:
+                writer.write(data)
+        writer.close()
+
+    async def _connect(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        number = self.connection_count
+        there = await asyncio.open_connection('localhost', self._target_port)
+        self._connections += [writer, there[1]]
+        for args in [(reader, there[1]), (there[0], writer)]:
+            self._copies.append(asyncio.create_task(self._copy(number, *args)))
+
+    async def __aenter__(self) -> Self:
+        self._server = await asyncio.start_server(self._connect, 'localhost', 0)
+        self.port = self._server.sockets[0].getsockname()[1]
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self._server.close()
+        for copy in self._copies:
+            copy.cancel()
+        for connection in self._connections:
+            connection.close()

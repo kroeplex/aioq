@@ -1,11 +1,13 @@
 import asyncio
 import httpx
+from . import _access
 from . import _errors
-from collections.abc import Awaitable
-from collections.abc import Callable
 from collections.abc import Mapping
 
 _TIMEOUT = 10.0
+
+_UNFINISHED_STATUS_CODES = (408, 499)
+"""They say that a request took too long or was cut off, and not that it did nothing."""
 
 
 def _get_error_message(response: httpx.Response) -> str:
@@ -28,7 +30,7 @@ class SendingApi:
     def __init__(
         self,
         name: str,
-        get_token: Callable[[], Awaitable[str]],
+        get_token: _access.TokenGetter,
         http_client: httpx.AsyncClient | None,
     ) -> None:
         self._name = name
@@ -41,15 +43,6 @@ class SendingApi:
         if self._owns_http_client:
             await self._http_client.aclose()
 
-    async def _get_headers(self) -> dict[str, str]:
-        try:
-            token = await self._get_token()
-        except Exception as error:
-            raise _errors.SendError(
-                f'Failed to get an access token: {error!r}', may_be_queued=False
-            ) from error
-        return {'Authorization': f'Bearer {token}'}
-
     async def post(self, url: str, body: Mapping[str, object]) -> None:
         """
         Raises:
@@ -58,9 +51,11 @@ class SendingApi:
         is_sending = False
         try:
             async with asyncio.timeout(_TIMEOUT):
-                headers = await self._get_headers()
+                headers = await _access.get_headers(self._get_token)
                 is_sending = True
                 response = await self._http_client.post(url, headers=headers, json=body)
+        except _access.NoTokenError as error:
+            raise _errors.SendError(str(error), may_be_queued=False) from error
         except TimeoutError as error:
             raise _errors.SendError(
                 f'{self._name} took longer than {_TIMEOUT} s.', may_be_queued=is_sending
@@ -75,5 +70,8 @@ class SendingApi:
             raise _errors.SendError(
                 f'{self._name} answered {response.status_code}: '
                 f'{_get_error_message(response)}',
-                may_be_queued=response.is_server_error,
+                may_be_queued=(
+                    response.is_server_error
+                    or response.status_code in _UNFINISHED_STATUS_CODES
+                ),
             )

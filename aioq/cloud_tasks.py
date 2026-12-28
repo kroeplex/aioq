@@ -95,7 +95,8 @@ class Sender:
                 as :func:`aioq.google.make_token_getter` does.
             limits: What Cloud Tasks can do, if that has changed.
             http_client: The client to call Cloud Tasks with, if not one of its own.
-                Senders can share one, and whoever made it closes it.
+                Senders can share one, and whoever made it closes it.  Sending is given
+                up after 10 seconds, whatever the client allows.
         """
         self._tasks_url = f'{_API_URL}/{queue_path}/tasks'
         self._url = url
