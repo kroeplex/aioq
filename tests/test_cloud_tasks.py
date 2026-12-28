@@ -115,8 +115,9 @@ class Test_Sender__send:
                 'dispatchDeadline': '330s',
                 'retryConfig': {
                     'maxAttempts': -1,
-                    'minBackoff': '10.0s',
-                    'maxBackoff': '600.0s',
+                    'minBackoff': '10s',
+                    'maxBackoff': '600s',
+                    'maxDoublings': 16,
                 },
             }
         ]
@@ -124,16 +125,19 @@ class Test_Sender__send:
     async def test__backoff(self) -> None:
         cloud_tasks = FakeCloudTasks()
         async with cloud_tasks.make_sender(
-            min_backoff=timedelta(milliseconds=500), max_backoff=timedelta(hours=1)
+            min_backoff=timedelta(milliseconds=1500), max_backoff=timedelta(hours=1)
         ) as sender:
             await sender.send(_make_dispatch())
         assert cloud_tasks.tasks[0]['retryConfig'] == {
             'maxAttempts': -1,
-            'minBackoff': '0.5s',
-            'maxBackoff': '3600.0s',
+            'minBackoff': '2s',
+            'maxBackoff': '3600s',
+            'maxDoublings': 16,
         }
 
-    @pytest.mark.parametrize('min_backoff', [timedelta(0), timedelta(minutes=11)])
+    @pytest.mark.parametrize(
+        'min_backoff', [timedelta(seconds=0.9), timedelta(minutes=11)]
+    )
     def test__impossible_backoff(self, min_backoff: timedelta) -> None:
         with pytest.raises(ValueError, match='min_backoff'):
             FakeCloudTasks().make_sender(min_backoff=min_backoff)

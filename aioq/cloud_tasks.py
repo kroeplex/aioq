@@ -93,17 +93,19 @@ class Sender:
             get_token: Gets an access token to call Cloud Tasks with.  It's called for
                 each message, so it should keep the token until that's about to expire,
                 as :func:`aioq.google.make_token_getter` does.
-            min_backoff: How long Cloud Tasks waits before it tries a message again.  The
-                wait then doubles each time.  The queue's own retry settings don't
-                apply to these messages.
+            min_backoff: How long Cloud Tasks waits before it tries a message again, at
+                least a second.  The wait then doubles each time.  The queue's own retry
+                settings don't apply to these messages.
             max_backoff: How long that wait gets, at most.
             limits: What Cloud Tasks can do, if that has changed.
             http_client: The client to call Cloud Tasks with, if not one of its own.
                 Senders can share one, and whoever made it closes it.  Sending is given
                 up after 10 seconds, whatever the client allows.
         """
-        if not timedelta(0) < min_backoff <= max_backoff:
-            raise ValueError('`min_backoff` has to be positive, and not over the max.')
+        if not timedelta(seconds=1) <= min_backoff <= max_backoff:
+            raise ValueError(
+                '`min_backoff` has to be at least a second, and at most `max_backoff`.'
+            )
 
         self._tasks_url = f'{_API_URL}/{queue_path}/tasks'
         self._url = url
@@ -114,8 +116,9 @@ class Sender:
             # When to give up is for the receiver to say.
             'maxAttempts': -1,
             # Without these, it would take its defaults, and not what the queue has.
-            'minBackoff': f'{min_backoff.total_seconds()}s',
-            'maxBackoff': f'{max_backoff.total_seconds()}s',
+            'minBackoff': _format_seconds(min_backoff),
+            'maxBackoff': _format_seconds(max_backoff),
+            'maxDoublings': 16,
         }
         self._api = _http.SendingApi('Cloud Tasks', get_token, http_client)
 
