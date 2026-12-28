@@ -1,5 +1,6 @@
 import aioq
 import aioq.pubsub
+import anyio
 import asyncio
 import contextlib
 import httpx
@@ -49,6 +50,7 @@ class App:
         self.token_gate = asyncio.Event()
         self.token_gate.set()
         self.token_count = 0
+        self.when_cancelled = 'ends'
 
         router = aioq.Router(IMAGES)
 
@@ -84,7 +86,14 @@ class App:
 
     async def get_token(self) -> str:
         self.token_count += 1
-        await self.token_gate.wait()
+        try:
+            await self.token_gate.wait()
+        except asyncio.CancelledError:
+            if self.when_cancelled == 'fails':
+                raise RuntimeError('Interrupted.') from None
+            if self.when_cancelled == 'carries on':
+                await self.token_gate.wait()
+            raise
         if self.token_error is not None:
             raise self.token_error
         return await _get_token()
@@ -196,7 +205,11 @@ class Test_pull:
             await _wait_until(lambda: app.started)
             app.pubsub.take_back()
             await _wait_until(lambda: app.pubsub.delivered_count == 2)
-            await asyncio.sleep(0.01)
+            # The new delivery has a deadline of its own, so it's renewed at once.
+            async with asyncio.timeout(5 * _pubsub.SECOND):
+                await _wait_until(
+                    lambda: len(app.pubsub.get_calls('modifyAckDeadline')) == 2
+                )
             app.gate.set()
             await _wait_until(lambda: not app.pubsub.waiting_count)
         assert app.started == app.finished == ['gated']
@@ -236,17 +249,34 @@ class Test_pull:
             app.token_gate.set()
             await _wait_until(lambda: app.finished == ['a'])
 
-    async def test__cancelled_from_within(self, app: App) -> None:
+    @pytest.mark.parametrize('how', ['raises', 'cancels itself', 'panics'])
+    async def test__ends_in_an_unusual_way(self, app: App, how: str) -> None:
+        """The message waits before another try, and its slot is free for others."""
+
+        class Panic(BaseException):
+            """What some extensions raise, so that nobody catches it."""
+
         calls = []
 
         async def handle(delivery: aioq.Delivery) -> aioq.Outcome:
-            calls.append(delivery)
+            calls.append(delivery.body)
+            if delivery.body == b'odd':
+                if how == 'raises':
+                    raise asyncio.CancelledError
+                if how == 'panics':
+                    raise Panic
+                current = asyncio.current_task()
+                assert current is not None
+                current.cancel()
+                await asyncio.sleep(1)
             app.stop.set()
-            raise asyncio.CancelledError
+            return aioq.Outcome.DONE
 
-        app.pubsub.put(b'')
-        await app.pull(handler=handle)
-        assert len(calls) == 1
+        app.pubsub.put(b'odd')
+        app.pubsub.put(b'next')
+        async with asyncio.timeout(1):
+            await app.pull(handler=handle, max_concurrent=1)
+        assert calls == [b'odd', b'next']
         assert _get_waits(app.pubsub) == [10]
 
     async def test__broker_does_not_wait_for_messages(self, app: App) -> None:
@@ -330,6 +360,16 @@ class Test_pull:
         app.pubsub.failures = [httpx.Response(404, text='No such subscription.')]
         with pytest.raises(aioq.BrokerError, match='No such subscription'):
             await app.pull()
+
+    async def test__comes_again_while_acknowledged(self, app: App) -> None:
+        app.pubsub.delays['acknowledge'] = [0.05]
+        async with app.pulling():
+            await app.client.send(app.resize.bind('a'))
+            await _wait_until(lambda: app.pubsub.get_calls('acknowledge'))
+            app.pubsub.take_back()
+            await _wait_until(lambda: not app.pubsub.waiting_count)
+        assert app.pubsub.delivered_count == 2
+        assert app.finished == ['a']
 
     async def test__failed_acknowledgement(self, app: App) -> None:
         """It's sent again, so that the task isn't run again."""
@@ -437,27 +477,47 @@ class Test_pull__stop:
         await app.pull()
         assert not app.pubsub.get_calls('pull')
 
-    async def test__message_arrives_with_the_stop(self) -> None:
+    @pytest.mark.parametrize('is_running', [False, True])
+    async def test__message_arrives_with_the_stop(self, is_running: bool) -> None:
+        """It's given back, unless an earlier delivery of it is running here."""
         stop = asyncio.Event()
-        lease = mock.create_autospec(_worker.Lease, instance=True)
+        leases = [
+            mock.create_autospec(_worker.Lease, instance=True, message_id='1')
+            for _ in range(2)
+        ]
+        batches = [leases[:1], leases[1:]] if is_running else [leases[1:]]
 
         class Source:
             renew_every = timedelta(seconds=20)
 
             async def pull(self, max_messages: int) -> list[_worker.Lease]:
-                stop.set()
-                return [lease] * min(max_messages, 1)
+                assert max_messages > 0
+                batch = batches.pop(0)
+                if not batches:
+                    stop.set()
+                return batch
 
-        handler = mock.AsyncMock()
+        async def handle(_: aioq.Delivery) -> aioq.Outcome:
+            await stop.wait()
+            await asyncio.sleep(0.01)
+            return aioq.Outcome.DONE
+
+        handler = mock.AsyncMock(side_effect=handle)
         await _worker.work(
             Source(),
             handler,
             stop=stop,
-            max_concurrent=1,
+            max_concurrent=2,
             drain_timeout=timedelta(seconds=1),
         )
-        handler.assert_not_called()
-        lease.give_back.assert_awaited_once_with()
+        assert handler.await_count == int(is_running)
+        assert leases[1].acknowledge.await_count == int(is_running)
+        assert leases[1].give_back.await_count == int(not is_running)
+
+    async def test__cancelled_by_anyio(self, app: App) -> None:
+        with anyio.move_on_after(0.05) as scope:
+            await app.pull()
+        assert scope.cancelled_caught
 
     @pytest.mark.parametrize('cancel_count', [0, 1, 2, 5])
     async def test__leaves_nothing_behind(self, app: App, cancel_count: int) -> None:
@@ -482,28 +542,48 @@ class Test_pull__stop:
         assert _get_waits(app.pubsub) == ([0, 0, 0] if cancel_count else [])
 
     @pytest.mark.parametrize('is_draining', [False, True])
+    @pytest.mark.parametrize('when_cancelled', ['ends', 'fails', 'carries on'])
     async def test__nothing_can_hold_it_up(
-        self, app: App, mocker: pytest_mock.MockerFixture, is_draining: bool
+        self,
+        app: App,
+        mocker: pytest_mock.MockerFixture,
+        is_draining: bool,
+        when_cancelled: str,
     ) -> None:
         """Neither a task that ignores being cancelled, nor a token that never comes."""
-        mocker.patch.object(_worker, 'LAST_STEPS_TIMEOUT', 0.1)
+        mocker.patch.object(_worker, '_LAST_STEPS_TIMEOUT', 0.1)
+        mocker.patch.object(_worker, '_CUT_OFF_TIMEOUT', 0.1)
         end = asyncio.Event()
         ended = asyncio.Event()
+        finish_one = asyncio.Event()
 
         async def handle(_: aioq.Delivery) -> aioq.Outcome:
             app.started.append('')
-            while not end.is_set():
-                with contextlib.suppress(asyncio.CancelledError):
-                    await end.wait()
-            ended.set()
+            if len(app.started) == 2:
+                await finish_one.wait()
+            else:
+                while not end.is_set():
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await end.wait()
+                ended.set()
             return aioq.Outcome.DONE
 
         app.pubsub.put(b'')
+        tasks_before = asyncio.all_tasks()
         worker = asyncio.create_task(
-            app.pull(handler=handle, drain_timeout=timedelta(seconds=0.05))
+            app.pull(
+                handler=handle, max_concurrent=2, drain_timeout=timedelta(seconds=0.05)
+            )
         )
         await _wait_until(lambda: app.started)
+        app.pubsub.put(b'')
+        await _wait_until(lambda: len(app.started) == 2)
         app.token_gate.clear()
+        app.when_cancelled = when_cancelled
+        # Both renewals are waiting for a token by then.
+        renewed_at = app.token_count
+        await _wait_until(lambda: app.token_count == renewed_at + 2)
+        finish_one.set()
         if is_draining:
             app.stop.set()
         else:
@@ -511,6 +591,11 @@ class Test_pull__stop:
         async with asyncio.timeout(1):
             await asyncio.wait([worker])
         assert not ended.is_set()
+        if when_cancelled != 'carries on':
+            await asyncio.sleep(2 * _pubsub.SECOND)
+            left_behind = asyncio.all_tasks() - tasks_before - app.pubsub.requests
+            assert len(left_behind - {worker}) == 1  # The run that ignores it.
+        app.token_gate.set()
         end.set()
         await ended.wait()
 

@@ -66,11 +66,7 @@ class _Api:
     async def _get_headers(self) -> dict[str, str]:
         try:
             token = await self._get_token()
-        except (Exception, asyncio.CancelledError) as error:
-            if isinstance(error, asyncio.CancelledError) and (
-                not _worker.is_cancelled_from_within()
-            ):
-                raise
+        except Exception as error:
             raise _worker.TemporaryError(
                 f'Failed to get an access token: {error!r}', may_have_arrived=False
             ) from error
@@ -98,6 +94,13 @@ class _Api:
             raise _worker.TemporaryError(
                 f'Failed to call Pub/Sub: {error!r}',
                 may_have_arrived=_http.may_have_arrived(error),
+            ) from error
+        except asyncio.CancelledError as error:
+            if not _worker.is_cancelled_from_within():
+                raise
+            raise _worker.TemporaryError(
+                'The call to Pub/Sub was cancelled from within.',
+                may_have_arrived=is_sending,
             ) from error
         return response
 

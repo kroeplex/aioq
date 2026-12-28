@@ -25,8 +25,10 @@ _RENEW_AGAIN_AFTER_ERROR = 1.0
 _SETTLE_FOR = 30.0
 """How long to keep telling the broker how a run ended, if that fails."""
 
-LAST_STEPS_TIMEOUT = 5.0
-"""How long the last steps of a shutdown may take, after draining."""
+_LAST_STEPS_TIMEOUT = 4.0
+_CUT_OFF_TIMEOUT = 1.0
+"""How long the last steps of a shutdown may take after draining, and then how long they
+may take to end when they're cancelled."""
 
 
 class TemporaryError(Exception):
@@ -91,7 +93,14 @@ class _Held:
 
     lease: Lease
     is_over: asyncio.Event = field(default_factory=asyncio.Event)
+    is_new: asyncio.Event = field(default_factory=asyncio.Event)
+    is_cut_off: bool = False
     renewing: asyncio.Task[None] | None = None
+
+    def replace_lease(self, lease: Lease) -> None:
+        """Goes by a newer delivery, since the broker may not accept the old one."""
+        self.lease = lease
+        self.is_new.set()
 
 
 async def _wait_for_any(
@@ -127,12 +136,13 @@ async def _keep_renewing(held: _Held, every: timedelta) -> None:
     """
     while not held.is_over.is_set():
         wait = every.total_seconds()
+        held.is_new.clear()
         try:
             await held.lease.renew()
         except Exception as error:  # pylint: disable=broad-exception-caught
             wait = _RENEW_AGAIN_AFTER_ERROR
             _logger.warning('Failed to renew a message: %s', error)
-        await _wait_for_any([], [held.is_over], wait)
+        await _wait_for_any([], [held.is_over, held.is_new], wait)
 
 
 async def _tell(lease: Lease, ending: _Ending) -> None:
@@ -155,11 +165,14 @@ async def _keep_telling(held: _Held, ending: _Ending) -> None:
     wait = _FIRST_WAIT_AFTER_ERROR
     is_over = False
     while not is_over:
+        lease = held.lease
         try:
-            await _tell(held.lease, ending)
-            is_over = True
+            await _tell(lease, ending)
+            is_over = held.lease is lease
         except TemporaryError as error:
-            is_over = loop.time() + wait > give_up_at
+            # The error may be all that's left of a cancellation.
+            is_cut_off = not is_cancelled_from_within()
+            is_over = is_cut_off or loop.time() + wait > give_up_at
             _logger.warning('Failed to %s a message: %s', ending.name.lower(), error)
             if not is_over:
                 await asyncio.sleep(wait)
@@ -192,7 +205,7 @@ class _Worker:
         self._max_concurrent = max_concurrent
         self._drain_timeout = drain_timeout
         self._held: dict[str, _Held] = {}
-        self._runs: set[asyncio.Task[_Ending]] = set()
+        self._runs: dict[asyncio.Task[_Ending], _Held] = {}
         self._settlings: set[asyncio.Task[None]] = set()
 
     def hurry(self) -> None:
@@ -215,10 +228,12 @@ class _Worker:
         if ending is not _Ending.ACKNOWLEDGE and held.renewing is not None:
             # A renewal that arrives late would undo the wait.
             await asyncio.wait([held.renewing])
-        await _keep_telling(held, ending)
+        try:
+            await _keep_telling(held, ending)
+        finally:
+            self._held.pop(held.lease.message_id, None)
         if held.renewing is not None:
             await asyncio.wait([held.renewing])
-        self._held.pop(held.lease.message_id, None)
 
     def _start_settling(self, held: _Held, ending: _Ending) -> None:
         settling = asyncio.create_task(self._settle(held, ending))
@@ -240,30 +255,44 @@ class _Worker:
             _logger.exception('The handler raised, so the message will be tried again')
         return ending
 
+    def _end(self, run: asyncio.Task[_Ending]) -> None:
+        """Settles a run, from outside, since a task that's cancelled before it starts
+        never runs any of its code."""
+        held = self._runs.pop(run)
+        ending = _Ending.RETRY_LATER
+        if run.cancelled():
+            # A task can also cancel itself, and would do so again at once.
+            if held.is_cut_off:
+                ending = _Ending.GIVE_BACK
+        elif run.exception() is not None:
+            _logger.error(
+                'The handler raised, so the message will be tried again',
+                exc_info=run.exception(),
+            )
+        else:
+            ending = run.result()
+        self._start_settling(held, ending)
+
     def _start(self, lease: Lease) -> None:
-        running = self._held.get(lease.message_id)
-        if running is not None:
+        held = _Held(lease)
+        self._held[lease.message_id] = held
+        held.renewing = asyncio.create_task(
+            _keep_renewing(held, self._source.renew_every)
+        )
+        run = asyncio.create_task(self._run(lease.delivery))
+        self._runs[run] = held
+        run.add_done_callback(self._end)
+
+    def _take(self, lease: Lease) -> None:
+        held = self._held.get(lease.message_id)
+        if held is not None:
             # The broker took it back, such as when it couldn't be reached for long.
             _logger.warning('A message came again while it was still running')
-            running.lease = lease
+            held.replace_lease(lease)
+        elif self._is_stopping:
+            self._start_settling(_Held(lease), _Ending.GIVE_BACK)
         else:
-            held = _Held(lease)
-            self._held[lease.message_id] = held
-            held.renewing = asyncio.create_task(
-                _keep_renewing(held, self._source.renew_every)
-            )
-
-            # A task that's cancelled before it starts never runs any of its code, so
-            # its end is dealt with from outside.
-            def end(run: asyncio.Task[_Ending]) -> None:
-                self._runs.discard(run)
-                self._start_settling(
-                    held, _Ending.GIVE_BACK if run.cancelled() else run.result()
-                )
-
-            run = asyncio.create_task(self._run(lease.delivery))
-            self._runs.add(run)
-            run.add_done_callback(end)
+            self._start(lease)
 
     async def _pull_once(self, max_messages: int) -> Sequence[Lease]:
         """Pulls, and cuts that short when it's time to stop."""
@@ -297,10 +326,7 @@ class _Worker:
                 started_at = loop.time()
                 leases = await self._pull(room)
                 for lease in leases:
-                    if self._is_stopping:
-                        self._start_settling(_Held(lease), _Ending.GIVE_BACK)
-                    else:
-                        self._start(lease)
+                    self._take(lease)
 
                 wait = started_at + _SHORTEST_PULL - loop.time()
                 if not leases and wait > 0:
@@ -315,12 +341,13 @@ class _Worker:
 
         if self._runs:
             _logger.warning('Cancelling %s runs, to be tried again', len(self._runs))
-            for run in self._runs:
+            for run, held in self._runs.items():
+                held.is_cut_off = True
                 run.cancel()
 
     async def _take_last_steps(self) -> None:
         loop = asyncio.get_running_loop()
-        give_up_at = loop.time() + LAST_STEPS_TIMEOUT
+        give_up_at = loop.time() + _LAST_STEPS_TIMEOUT
         while (self._runs or self._settlings) and give_up_at - loop.time() > 0:
             await asyncio.wait(
                 [*self._runs, *self._settlings],
@@ -335,12 +362,14 @@ class _Worker:
                 len(self._runs),
                 len(self._settlings),
             )
+        for held in self._held.values():
+            held.is_over.set()
         renewings = [x.renewing for x in self._held.values() if x.renewing is not None]
         remaining = [*self._settlings, *renewings]
         for task in remaining:
             task.cancel()
         if remaining:
-            await asyncio.wait(remaining)
+            await asyncio.wait(remaining, timeout=_CUT_OFF_TIMEOUT)
 
     async def work(self) -> None:
         try:
@@ -373,15 +402,17 @@ async def work(
         drain_timeout=drain_timeout,
     )
     working = asyncio.create_task(worker.work())
-    is_cancelled = False
+    cancellation: asyncio.CancelledError | None = None
     while not working.done():
         try:
             await asyncio.wait([working])
-        except asyncio.CancelledError:
-            is_cancelled = True
+        except asyncio.CancelledError as error:
+            cancellation = error
             worker.hurry()
 
-    if is_cancelled:
-        error = None if working.cancelled() else working.exception()
-        raise asyncio.CancelledError from error
+    if cancellation is not None:
+        if not working.cancelled() and working.exception() is not None:
+            _logger.error('The worker failed', exc_info=working.exception())
+        # Whoever cancelled may recognize it by the exception itself, as anyio does.
+        raise cancellation
     working.result()
