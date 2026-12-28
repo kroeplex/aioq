@@ -3,7 +3,10 @@ import aioq.pubsub
 import anyio
 import asyncio
 import contextlib
+import grpc
+import grpc.aio
 import httpx
+import inspect
 import os
 import pytest
 import pytest_mock
@@ -12,6 +15,7 @@ import re
 import signal
 import time
 from . import _pubsub
+from aioq import _http
 from aioq import _worker
 from collections import Counter
 from collections.abc import AsyncIterator
@@ -29,15 +33,26 @@ async def _get_token() -> str:
 
 def _get_waits(pubsub: _pubsub.FakePubSub) -> list[int]:
     """How long the worker asked to wait each time, leaving out renewals."""
-    calls = pubsub.get_calls('modifyAckDeadline')
-    return [x['ackDeadlineSeconds'] for x in calls if x['ackDeadlineSeconds'] != _LEASE]
+    calls = pubsub.get_calls('modify_ack_deadline')
+    return [x.ack_deadline_seconds for x in calls if x.ack_deadline_seconds != _LEASE]
+
+
+def _get_worker_tasks() -> list[str]:
+    """What still runs of aioq's own, leaving out gRPC and the tests."""
+    coroutines = [x.get_coro() for x in asyncio.all_tasks()]
+    files = tuple(str(x.__file__) for x in (_worker, aioq.pubsub))
+    return [
+        x.__qualname__
+        for x in coroutines
+        if inspect.iscoroutine(x) and x.cr_code.co_filename in files
+    ]
 
 
 class App:
     """An app with one task, whose calls take as long and fail as often as they say."""
 
-    def __init__(self) -> None:
-        self.pubsub = _pubsub.FakePubSub()
+    def __init__(self, pubsub: _pubsub.FakePubSub) -> None:
+        self.pubsub = pubsub
         self.http_client = self.pubsub.make_http_client()
         self.stop = asyncio.Event()
         self.started: list[str] = []
@@ -113,7 +128,7 @@ class App:
             stop=stop or self.stop,
             max_concurrent=max_concurrent,
             drain_timeout=drain_timeout,
-            http_client=self.http_client,
+            channel=self.pubsub.channel,
         )
 
     @contextlib.asynccontextmanager
@@ -139,7 +154,7 @@ async def _wait_until(condition: object) -> None:
 
 
 @pytest.fixture(name='app')
-def _app(mocker: pytest_mock.MockerFixture) -> App:
+async def _app(mocker: pytest_mock.MockerFixture) -> AsyncIterator[App]:
     """An app whose driver goes by the fake's seconds, which are short."""
     for module, name in [
         (aioq.pubsub, '_RENEW_EVERY'),
@@ -147,7 +162,8 @@ def _app(mocker: pytest_mock.MockerFixture) -> App:
     ]:
         in_real_seconds = getattr(module, name)
         mocker.patch.object(module, name, in_real_seconds * _pubsub.SECOND)
-    return App()
+    async with _pubsub.FakePubSub() as pubsub:
+        yield App(pubsub)
 
 
 class Test_pull:
@@ -171,19 +187,19 @@ class Test_pull:
             await app.client.send(app.resize.bind('a', seconds=0.7))
             await _wait_until(lambda: not app.pubsub.waiting_count)
         assert app.started == ['a']
-        renewals = app.pubsub.get_calls('modifyAckDeadline')
+        renewals = app.pubsub.get_calls('modify_ack_deadline')
         assert len(renewals) >= 2
-        assert {x['ackDeadlineSeconds'] for x in renewals} == {_LEASE}
+        assert {x.ack_deadline_seconds for x in renewals} == {_LEASE}
 
     @pytest.mark.parametrize(
-        ('failures', 'delay'), [([httpx.Response(503)] * 3, 0.0), ([], 0.12)]
+        ('failures', 'delay'), [([grpc.StatusCode.UNAVAILABLE] * 3, 0.0), ([], 0.12)]
     )
     async def test__renewing_goes_badly(
-        self, app: App, failures: list[httpx.Response], delay: float
+        self, app: App, failures: list[grpc.StatusCode], delay: float
     ) -> None:
         """It's in time all the same, so nobody else gets the message."""
-        app.pubsub.fail_next['modifyAckDeadline'] = failures
-        app.pubsub.delays['modifyAckDeadline'] = delay
+        app.pubsub.fail_next['modify_ack_deadline'] = failures
+        app.pubsub.delays['modify_ack_deadline'] = delay
         async with app.pulling():
             await app.client.send(app.resize.bind('a', seconds=0.5))
             await _wait_until(lambda: not app.pubsub.waiting_count)
@@ -192,7 +208,7 @@ class Test_pull:
 
     async def test__late_renewal(self, app: App) -> None:
         """It doesn't undo the wait before another try."""
-        app.pubsub.delays['modifyAckDeadline'] = [0.1]
+        app.pubsub.delays['modify_ack_deadline'] = [0.1]
         async with app.pulling():
             await app.client.send(app.resize.bind('a', failures=1))
             async with asyncio.timeout(30 * _pubsub.SECOND):
@@ -202,13 +218,14 @@ class Test_pull:
         """It isn't run twice at once, and the newest delivery is acknowledged."""
         await app.client.send(app.resize.bind('gated'))
         async with app.pulling():
-            await _wait_until(lambda: app.started)
+            await _wait_until(lambda: app.pubsub.get_calls('modify_ack_deadline'))
+            await asyncio.sleep(0.01)
             app.pubsub.take_back()
             await _wait_until(lambda: app.pubsub.delivered_count == 2)
             # The new delivery has a deadline of its own, so it's renewed at once.
             async with asyncio.timeout(5 * _pubsub.SECOND):
                 await _wait_until(
-                    lambda: len(app.pubsub.get_calls('modifyAckDeadline')) == 2
+                    lambda: len(app.pubsub.get_calls('modify_ack_deadline')) == 2
                 )
             app.gate.set()
             await _wait_until(lambda: not app.pubsub.waiting_count)
@@ -226,9 +243,9 @@ class Test_pull:
             failed_at = app.token_count
             await _wait_until(lambda: app.token_count >= failed_at + 3)
             app.token_error = None
-            renewed_at = len(app.pubsub.get_calls('modifyAckDeadline'))
+            renewed_at = len(app.pubsub.get_calls('modify_ack_deadline'))
             await _wait_until(
-                lambda: len(app.pubsub.get_calls('modifyAckDeadline')) > renewed_at
+                lambda: len(app.pubsub.get_calls('modify_ack_deadline')) > renewed_at
             )
             app.gate.set()
             await _wait_until(lambda: not app.pubsub.waiting_count)
@@ -237,7 +254,10 @@ class Test_pull:
         assert app.started == app.finished == ['gated', 'next']
 
     async def test__token_never_comes(
-        self, app: App, mocker: pytest_mock.MockerFixture
+        self,
+        app: App,
+        caplog: pytest.LogCaptureFixture,
+        mocker: pytest_mock.MockerFixture,
     ) -> None:
         mocker.patch.object(aioq.pubsub, '_PULL_TIMEOUT', 0.05)
         await app.client.send(app.resize.bind('a'))
@@ -248,6 +268,7 @@ class Test_pull:
             app.token_gate = asyncio.Event()
             app.token_gate.set()
             await _wait_until(lambda: app.finished == ['a'])
+        assert 'Failed to pull' in caplog.text
 
     @pytest.mark.parametrize('how', ['raises', 'cancels itself', 'panics'])
     async def test__ends_in_an_unusual_way(self, app: App, how: str) -> None:
@@ -287,6 +308,40 @@ class Test_pull:
             await _wait_until(lambda: not app.pubsub.waiting_count)
         assert 3 <= len(app.pubsub.get_calls('pull')) <= 7
 
+    async def test__no_messages_in_time(
+        self,
+        app: App,
+        caplog: pytest.LogCaptureFixture,
+        mocker: pytest_mock.MockerFixture,
+    ) -> None:
+        """That isn't an error, however Pub/Sub puts it."""
+        mocker.patch.object(aioq.pubsub, '_PULL_TIMEOUT', 0.05)
+        app.pubsub.failures = [grpc.StatusCode.DEADLINE_EXCEEDED]
+        async with app.pulling():
+            await _wait_until(lambda: len(app.pubsub.get_calls('pull')) == 3)
+            await app.client.send(app.resize.bind('a'))
+            await _wait_until(lambda: app.finished == ['a'])
+        assert not caplog.records
+
+    async def test__channel_of_its_own(
+        self, app: App, mocker: pytest_mock.MockerFixture
+    ) -> None:
+        open_channel = mocker.patch.object(
+            grpc.aio, 'secure_channel', return_value=app.pubsub.channel
+        )
+        app.stop.set()
+        await aioq.pubsub.pull(
+            app.registry.handle,
+            _pubsub.SUBSCRIPTION,
+            get_token=_get_token,
+            stop=app.stop,
+            max_concurrent=1,
+        )
+        assert open_channel.call_args.args[0] == 'pubsub.googleapis.com:443'
+        with pytest.raises(grpc.aio.UsageError, match='closed'):
+            app.pubsub.channel.unary_unary('/a/b')
+            await app.pubsub.channel.channel_ready()
+
     async def test__nothing_to_run_at_once(self, app: App) -> None:
         with pytest.raises(ValueError, match='at least 1'):
             await app.pull(max_concurrent=0)
@@ -298,7 +353,7 @@ class Test_pull:
             await _wait_until(lambda: not app.pubsub.waiting_count)
         assert app.most_running == 3
         assert app.pubsub.delivered_count == 12
-        assert max(x['maxMessages'] for x in app.pubsub.get_calls('pull')) == 3
+        assert max(x.max_messages for x in app.pubsub.get_calls('pull')) == 3
 
     @pytest.mark.parametrize(
         ('age', 'wait'),
@@ -326,7 +381,7 @@ class Test_pull:
             get_token=_get_token,
             stop=app.stop,
             max_concurrent=1,
-            http_client=app.http_client,
+            channel=app.pubsub.channel,
         )
         assert counts == [7]
         assert _get_waits(app.pubsub) == [wait]
@@ -340,25 +395,24 @@ class Test_pull:
         mocker.patch.object(_worker, '_LONGEST_WAIT_AFTER_ERROR', 0.2)
         app.pubsub.put(b'junk')
         app.pubsub.failures = [
-            httpx.ConnectError('No route.'),
-            httpx.Response(503),
-            httpx.ReadTimeout('Too slow.'),
-            httpx.Response(429),
-            httpx.Response(401),
-            httpx.Response(499),
-            httpx.Response(200, text='<html>'),
-            httpx.DecodingError('Not gzip.'),
+            grpc.StatusCode.UNAVAILABLE,
+            grpc.StatusCode.INTERNAL,
+            grpc.StatusCode.UNKNOWN,
+            grpc.StatusCode.RESOURCE_EXHAUSTED,
+            grpc.StatusCode.UNAUTHENTICATED,
+            grpc.StatusCode.CANCELLED,
+            grpc.StatusCode.ABORTED,
         ]
         started_at = time.monotonic()
         async with app.pulling():
             await _wait_until(lambda: not app.pubsub.waiting_count)
-        assert re.findall(r'again in (\S+) s', caplog.text) == ['0.1'] + ['0.2'] * 7
-        assert time.monotonic() - started_at >= 1.5
+        assert re.findall(r'again in (\S+) s', caplog.text) == ['0.1'] + ['0.2'] * 6
+        assert time.monotonic() - started_at >= 1.3
 
     async def test__set_up_wrongly(self, app: App) -> None:
         """Trying again wouldn't help, and whoever runs the worker has to hear of it."""
-        app.pubsub.failures = [httpx.Response(404, text='No such subscription.')]
-        with pytest.raises(aioq.BrokerError, match='No such subscription'):
+        app.pubsub.failures = [grpc.StatusCode.NOT_FOUND]
+        with pytest.raises(aioq.BrokerError, match='NOT_FOUND'):
             await app.pull()
 
     async def test__comes_again_while_acknowledged(self, app: App) -> None:
@@ -373,19 +427,21 @@ class Test_pull:
 
     async def test__failed_acknowledgement(self, app: App) -> None:
         """It's sent again, so that the task isn't run again."""
-        app.pubsub.fail_next['acknowledge'] = [httpx.Response(503)] * 2
+        app.pubsub.fail_next['acknowledge'] = [grpc.StatusCode.UNAVAILABLE] * 2
         async with app.pulling():
             await app.client.send(app.resize.bind('a'))
             await _wait_until(lambda: not app.pubsub.waiting_count)
         assert app.finished == ['a']
 
-    @pytest.mark.parametrize('status_code', [400, 503])
+    @pytest.mark.parametrize(
+        'code', [grpc.StatusCode.INVALID_ARGUMENT, grpc.StatusCode.UNAVAILABLE]
+    )
     async def test__acknowledgement_never_works(
-        self, app: App, mocker: pytest_mock.MockerFixture, status_code: int
+        self, app: App, mocker: pytest_mock.MockerFixture, code: grpc.StatusCode
     ) -> None:
         """Then the message comes again, which a task has to allow for."""
         mocker.patch.object(_worker, '_SETTLE_FOR', 0.05)
-        app.pubsub.fail_next['acknowledge'] = [httpx.Response(status_code)]
+        app.pubsub.fail_next['acknowledge'] = [code]
         async with app.pulling():
             await app.client.send(app.resize.bind('a'))
             await _wait_until(lambda: not app.pubsub.waiting_count)
@@ -418,7 +474,7 @@ class Test_pull__stop:
         assert app.cancelled == ['gated']
 
         # It's given back for someone else to run at once.
-        assert app.pubsub.get_calls('modifyAckDeadline')[-1]['ackDeadlineSeconds'] == 0
+        assert app.pubsub.get_calls('modify_ack_deadline')[-1].ack_deadline_seconds == 0
         app.gate.set()
         app.stop.clear()
         async with app.pulling():
@@ -448,7 +504,7 @@ class Test_pull__stop:
         with pytest.raises(asyncio.CancelledError):
             await worker
         assert app.cancelled == ['gated']
-        assert app.pubsub.get_calls('modifyAckDeadline')[-1]['ackDeadlineSeconds'] == 0
+        assert app.pubsub.get_calls('modify_ack_deadline')[-1].ack_deadline_seconds == 0
 
     async def test__does_not_wait_for_messages(self, app: App) -> None:
         app.pubsub.hold_pulls_for = 2.0
@@ -458,11 +514,23 @@ class Test_pull__stop:
         async with asyncio.timeout(0.5):
             await worker
 
+    async def test__takes_nothing_with_it(self, app: App) -> None:
+        """Its last pull ends too, or that would take the next message, for nobody."""
+        app.pubsub.hold_pulls_for = 2.0
+        worker = asyncio.create_task(app.pull())
+        await _wait_until(lambda: app.pubsub.get_calls('pull'))
+        app.stop.set()
+        await worker
+        await asyncio.sleep(0.01)
+        app.pubsub.put(b'')
+        await asyncio.sleep(0.05)
+        assert not app.pubsub.delivered_count
+
     async def test__does_not_wait_after_an_error(
         self, app: App, mocker: pytest_mock.MockerFixture
     ) -> None:
         mocker.patch.object(_worker, '_FIRST_WAIT_AFTER_ERROR', 2.0)
-        app.pubsub.failures = [httpx.Response(503)]
+        app.pubsub.failures = [grpc.StatusCode.UNAVAILABLE]
         worker = asyncio.create_task(app.pull())
         await _wait_until(lambda: app.pubsub.get_calls('pull'))
         await asyncio.sleep(0.01)
@@ -522,10 +590,9 @@ class Test_pull__stop:
     @pytest.mark.parametrize('cancel_count', [0, 1, 2, 5])
     async def test__leaves_nothing_behind(self, app: App, cancel_count: int) -> None:
         """Nor does it take long, however long it may drain."""
-        app.pubsub.delays['modifyAckDeadline'] = 0.05
+        app.pubsub.delays['modify_ack_deadline'] = 0.05
         for name in ['a', 'gated', 'gated', 'gated']:
             await app.client.send(app.resize.bind(name))
-        tasks_before = asyncio.all_tasks()
         worker = asyncio.create_task(app.pull(drain_timeout=timedelta(minutes=1)))
         await _wait_until(lambda: len(app.started) == 4)
         async with asyncio.timeout(1):
@@ -537,8 +604,7 @@ class Test_pull__stop:
                 app.stop.set()
             await asyncio.wait([worker])
         assert worker.cancelled() is (cancel_count > 0)
-        left_behind = asyncio.all_tasks() - tasks_before - app.pubsub.requests
-        assert left_behind <= {worker}
+        assert not _get_worker_tasks()
         assert _get_waits(app.pubsub) == ([0, 0, 0] if cancel_count else [])
 
     @pytest.mark.parametrize('is_draining', [False, True])
@@ -569,7 +635,6 @@ class Test_pull__stop:
             return aioq.Outcome.DONE
 
         app.pubsub.put(b'')
-        tasks_before = asyncio.all_tasks()
         worker = asyncio.create_task(
             app.pull(
                 handler=handle, max_concurrent=2, drain_timeout=timedelta(seconds=0.05)
@@ -593,8 +658,7 @@ class Test_pull__stop:
         assert not ended.is_set()
         if when_cancelled != 'carries on':
             await asyncio.sleep(2 * _pubsub.SECOND)
-            left_behind = asyncio.all_tasks() - tasks_before - app.pubsub.requests
-            assert len(left_behind - {worker}) == 1  # The run that ignores it.
+            assert len(_get_worker_tasks()) == 1  # The run that ignores it.
         app.token_gate.set()
         end.set()
         await ended.wait()
@@ -681,7 +745,7 @@ class Test_Sender__send:
     async def test__refused(
         self, app: App, failure: httpx.Response | Exception, may_be_queued: bool
     ) -> None:
-        app.pubsub.failures = [failure]
+        app.pubsub.publish_failure = failure
         with pytest.raises(aioq.SendError) as raised:
             await app.client.send(app.resize.bind('a'))
         assert raised.value.may_be_queued is may_be_queued
@@ -691,7 +755,7 @@ class Test_Sender__send:
         self, app: App, mocker: pytest_mock.MockerFixture, may_be_queued: bool
     ) -> None:
         """Whether it's queued depends on whether it was sent yet."""
-        mocker.patch.object(aioq.pubsub, '_CALL_TIMEOUT', 0.05)
+        mocker.patch.object(_http, '_TIMEOUT', 0.05)
         if may_be_queued:
             app.pubsub.delays['publish'] = 0.5
         else:

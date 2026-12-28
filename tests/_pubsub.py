@@ -1,17 +1,26 @@
-"""A Pub/Sub of the tests' own, which speaks its REST API and keeps deadlines."""
+"""A Pub/Sub of the tests' own: a gRPC server on this machine, which keeps deadlines."""
+
+# pylint: disable=no-member  # Of protobuf's generated modules.
 
 import asyncio
 import base64
+import grpc
+import grpc.aio
 import httpx
 import json
 import time
-import weakref
+from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+from google import pubsub_v1
+from google.protobuf import empty_pb2
+from types import TracebackType
 from typing import Any
+from typing import NoReturn
+from typing import Self
 
 SUBSCRIPTION = 'projects/my-project/subscriptions/images'
 TOPIC = 'projects/my-project/topics/images'
@@ -20,7 +29,7 @@ SECOND = 0.02
 
 @dataclass
 class _Stored:
-    data: str
+    data: bytes
     published_at: datetime
     available_at: float = 0.0
     ack_ids: list[str] = field(default_factory=list)
@@ -29,34 +38,110 @@ class _Stored:
 class FakePubSub:
     """One topic with one subscription.
 
-    Args:
-        second: How long a second is.  Pub/Sub counts deadlines in whole ones, which
-            would make for slow tests.
+    A second is only :data:`SECOND` long.  Pub/Sub counts deadlines in whole ones, which
+    would make for slow tests.
     """
 
-    def __init__(self, second: float = SECOND) -> None:
-        self._second = second
+    channel: grpc.aio.Channel
+    _server: grpc.aio.Server
+
+    def __init__(self) -> None:
         self._messages: dict[int, _Stored] = {}
         self._next_id = 0
-        self.calls: list[tuple[str, dict[str, Any]]] = []
-        self.failures: list[httpx.Response | Exception] = []
-        self.fail_next: dict[str, list[httpx.Response]] = {}
+        self.calls: list[tuple[str, Any]] = []
+        self.failures: list[grpc.StatusCode] = []
+        self.fail_next: dict[str, list[grpc.StatusCode]] = {}
+        self.publish_failure: httpx.Response | Exception | None = None
         self.hold_pulls_for = 0.2
-        self.requests: set[asyncio.Task[httpx.Response]] = set()
-        self._hung_up: weakref.WeakSet[asyncio.Task[httpx.Response]] = weakref.WeakSet()
         self.delays: dict[str, float | list[float]] = {}
         """How long to take over each method: always, or for the next few requests."""
         self.delivered_count = 0
         self.delivery_attempt = 0
+        self._requests: set[asyncio.Task[None]] = set()
+
+    async def __aenter__(self) -> Self:
+        def handle(
+            func: Callable[..., Any], request_type: Any, serialize: Callable[..., bytes]
+        ) -> 'grpc.RpcMethodHandler[Any, Any]':
+            return grpc.unary_unary_rpc_method_handler(
+                func,
+                request_deserializer=request_type.deserialize,
+                response_serializer=serialize,
+            )
+
+        empty = empty_pb2.Empty.SerializeToString
+        methods = {
+            'Pull': handle(
+                self._handle_pull,
+                pubsub_v1.PullRequest,
+                pubsub_v1.PullResponse.serialize,
+            ),
+            'Acknowledge': handle(
+                self._handle_acknowledge, pubsub_v1.AcknowledgeRequest, empty
+            ),
+            'ModifyAckDeadline': handle(
+                self._handle_modify, pubsub_v1.ModifyAckDeadlineRequest, empty
+            ),
+        }
+        self._server = grpc.aio.server()
+        self._server.add_generic_rpc_handlers(
+            [
+                grpc.method_handlers_generic_handler(
+                    'google.pubsub.v1.Subscriber', methods
+                )
+            ]
+        )
+        port = self._server.add_insecure_port('localhost:0')
+        await self._server.start()
+        self.channel = grpc.aio.insecure_channel(f'localhost:{port}')
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        await self.channel.close()
+        await self._server.stop(None)
 
     @property
     def waiting_count(self) -> int:
         return len(self._messages)
 
-    def get_calls(self, method: str) -> list[dict[str, Any]]:
-        return [body for name, body in self.calls if name == method]
+    def get_calls(self, method: str) -> list[Any]:
+        return [request for name, request in self.calls if name == method]
 
-    def _take(self, max_messages: int) -> list[dict[str, Any]]:
+    async def _begin(
+        self,
+        method: str,
+        request: Any,
+        context: grpc.aio.ServicerContext[Any, Any],
+    ) -> None:
+        """Does what's the same for every method, which includes failing."""
+        metadata = dict(context.invocation_metadata() or ())
+        assert metadata['authorization'] == 'Bearer access-token'
+        assert request.subscription == SUBSCRIPTION
+        self.calls.append((method, request))
+
+        delays = self.delays.get(method, 0)
+        if isinstance(delays, list):
+            await asyncio.sleep(delays.pop(0) if delays else 0)
+        else:
+            await asyncio.sleep(delays)
+
+        failures = self.failures or self.fail_next.get(method)
+        if failures:
+            await self._fail(failures.pop(0), context)
+
+    @staticmethod
+    async def _fail(
+        code: grpc.StatusCode, context: grpc.aio.ServicerContext[Any, Any]
+    ) -> NoReturn:
+        await context.abort(code, f'Told to say {code.name}.')
+        raise AssertionError('That raises.')
+
+    def _take(self, max_messages: int) -> list[pubsub_v1.ReceivedMessage]:
         now = time.monotonic()
         available = [x for x in self._messages.items() if x[1].available_at <= now]
         received = []
@@ -64,112 +149,85 @@ class FakePubSub:
             self._next_id += 1
             ack_id = f'{key}/{self._next_id}'
             stored.ack_ids.append(ack_id)
-            stored.available_at = now + 10 * self._second
+            stored.available_at = now + 10 * SECOND
             self.delivered_count += 1
             received.append(
-                {
-                    'ackId': ack_id,
-                    'deliveryAttempt': self.delivery_attempt,
-                    'message': {
-                        'data': stored.data,
-                        'messageId': str(key),
-                        'publishTime': stored.published_at.isoformat(),
-                    },
-                }
+                pubsub_v1.ReceivedMessage(
+                    ack_id=ack_id,
+                    delivery_attempt=self.delivery_attempt,
+                    message=pubsub_v1.PubsubMessage(
+                        data=stored.data,
+                        message_id=str(key),
+                        publish_time=stored.published_at,
+                    ),
+                )
             )
         return received
 
-    async def _pull(self, body: dict[str, Any]) -> dict[str, Any]:
-        assert body['maxMessages'] > 0
+    async def _handle_pull(
+        self, request: pubsub_v1.PullRequest, context: Any
+    ) -> pubsub_v1.PullResponse:
+        """Waits for messages.  It's cancelled when whoever is asking hangs up."""
+        await self._begin('pull', request, context)
+        assert request.max_messages > 0
         give_up_at = time.monotonic() + self.hold_pulls_for
-        received = self._take(body['maxMessages'])
-        while (
-            not received
-            and time.monotonic() < give_up_at
-            and asyncio.current_task() not in self._hung_up
-        ):
+        received = self._take(request.max_messages)
+        while not received and time.monotonic() < give_up_at:
             await asyncio.sleep(0.001)
-            received = self._take(body['maxMessages'])
-        return {'receivedMessages': received} if received else {}
+            received = self._take(request.max_messages)
+        return pubsub_v1.PullResponse(received_messages=received)
 
-    def _publish(self, body: dict[str, Any]) -> dict[str, Any]:
-        for message in body['messages']:
-            self._next_id += 1
-            self._messages[self._next_id] = _Stored(
-                data=message['data'], published_at=datetime.now(timezone.utc)
-            )
-        return {'messageIds': [str(self._next_id)]}
+    async def _finish(self, serving: asyncio.Task[None]) -> None:
+        """Sees a request through, even if whoever sent it hangs up."""
+        self._requests.add(serving)
+        serving.add_done_callback(self._requests.discard)
+        await asyncio.shield(serving)
 
-    def _acknowledge(self, body: dict[str, Any]) -> dict[str, Any]:
-        for ack_id in body['ackIds']:
+    async def _acknowledge(self, request: Any, context: Any) -> None:
+        await self._begin('acknowledge', request, context)
+        for ack_id in request.ack_ids:
             key = int(ack_id.split('/')[0])
             # Google only says that an older delivery's may work, so here it doesn't.
             if key in self._messages and self._messages[key].ack_ids[-1] == ack_id:
                 del self._messages[key]
-        return {}
 
-    def _modify(self, body: dict[str, Any]) -> dict[str, Any]:
-        seconds = body['ackDeadlineSeconds']
-        assert isinstance(seconds, int) and 0 <= seconds <= 600
-        for ack_id in body['ackIds']:
+    async def _handle_acknowledge(self, request: Any, context: Any) -> empty_pb2.Empty:
+        await self._finish(asyncio.create_task(self._acknowledge(request, context)))
+        return empty_pb2.Empty()
+
+    async def _modify(self, request: Any, context: Any) -> None:
+        await self._begin('modify_ack_deadline', request, context)
+        assert 0 <= request.ack_deadline_seconds <= 600
+        for ack_id in request.ack_ids:
             stored = self._messages.get(int(ack_id.split('/')[0]))
             # Only the latest delivery has a say.
             if stored is not None and stored.ack_ids[-1] == ack_id:
-                stored.available_at = time.monotonic() + seconds * self._second
-        return {}
+                wait = request.ack_deadline_seconds * SECOND
+                stored.available_at = time.monotonic() + wait
 
-    async def _handle(self, request: httpx.Request) -> httpx.Response:
-        """Serves a request to its end, even if whoever sent it hangs up.
+    async def _handle_modify(self, request: Any, context: Any) -> empty_pb2.Empty:
+        await self._finish(asyncio.create_task(self._modify(request, context)))
+        return empty_pb2.Empty()
 
-        Only a pull that's still waiting for messages ends then.  Otherwise it would take
-        the next one, for nobody.
-        """
-        serving = asyncio.create_task(self._serve(request))
-        self.requests.add(serving)
-        serving.add_done_callback(self.requests.discard)
-        try:
-            response = await asyncio.shield(serving)
-        except asyncio.CancelledError:
-            self._hung_up.add(serving)
-            raise
-        return response
-
-    async def _serve(self, request: httpx.Request) -> httpx.Response:
+    async def _publish(self, request: httpx.Request) -> httpx.Response:
+        """Serves the REST API, for sending."""
         assert request.headers['Authorization'] == 'Bearer access-token'
-        path, method = request.url.path.removeprefix('/v1/').split(':')
-        assert path == (TOPIC if method == 'publish' else SUBSCRIPTION)
-        body = json.loads(request.content)
-        self.calls.append((method, body))
-        delays = self.delays.get(method, 0)
-        if isinstance(delays, list):
-            await asyncio.sleep(delays.pop(0) if delays else 0)
-        else:
-            await asyncio.sleep(delays)
-        response = httpx.Response(200)
-        if self.failures:
-            failure = self.failures.pop(0)
-            if isinstance(failure, Exception):
-                raise failure
-            response = failure
-        elif self.fail_next.get(method):
-            response = self.fail_next[method].pop(0)
-        elif method == 'pull':
-            response = httpx.Response(200, json=await self._pull(body))
-        elif method == 'publish':
-            response = httpx.Response(200, json=self._publish(body))
-        elif method == 'acknowledge':
-            response = httpx.Response(200, json=self._acknowledge(body))
-        else:
-            assert method == 'modifyAckDeadline'
-            response = httpx.Response(200, json=self._modify(body))
-        return response
+        assert request.url.path == f'/v1/{TOPIC}:publish'
+        await asyncio.sleep(self.delays.get('publish', 0))  # type: ignore[arg-type]
+        if isinstance(self.publish_failure, Exception):
+            raise self.publish_failure
+        if self.publish_failure is None:
+            for message in json.loads(request.content)['messages']:
+                self.put(base64.b64decode(message['data']))
+        return self.publish_failure or httpx.Response(200, json={'messageIds': ['1']})
 
     def make_http_client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(transport=httpx.MockTransport(self._handle))
+        return httpx.AsyncClient(transport=httpx.MockTransport(self._publish))
 
     def put(self, body: bytes, *, age: timedelta = timedelta(0)) -> None:
-        self._publish({'messages': [{'data': base64.b64encode(body).decode()}]})
-        self._messages[self._next_id].published_at -= age
+        self._next_id += 1
+        published_at = datetime.now(timezone.utc) - age
+        self._messages[self._next_id] = _Stored(body, published_at)
 
     def take_back(self) -> None:
         """Lets every message be delivered again, as if its deadline had passed."""

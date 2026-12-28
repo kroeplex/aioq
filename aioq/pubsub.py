@@ -3,7 +3,10 @@
 import asyncio
 import base64
 import contextlib
+import grpc
+import grpc.aio
 import httpx
+import logging
 import math
 from . import _errors
 from . import _http
@@ -13,19 +16,33 @@ from . import _worker
 from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
-from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+from google import pubsub_v1
+from google.api_core import exceptions as google_exceptions
+from google.pubsub_v1.services.subscriber.transports import (
+    SubscriberGrpcAsyncIOTransport as _SubscriberTransport,
+)
 from types import TracebackType
 from typing import Any
 from typing import Self
+from typing import cast
 
 type TokenGetter = Callable[[], Awaitable[str]]
 
+_logger = logging.getLogger(__name__)
+
 _API_URL = 'https://pubsub.googleapis.com/v1'
+_HOST = 'pubsub.googleapis.com:443'
+
+_CHANNEL_OPTIONS = [
+    ('grpc.keepalive_time_ms', 30_000),
+    ('grpc.max_receive_message_length', -1),
+]
+"""As Google's own client has them.  A dead connection is noticed even while waiting."""
 
 _LEASE = timedelta(seconds=60)
 _RENEW_EVERY = timedelta(seconds=20)
@@ -37,8 +54,14 @@ _CALL_TIMEOUT = 10.0
 _PULL_TIMEOUT = 120.0
 """A pull is held open for a while when there's nothing to deliver."""
 
-_TEMPORARY_STATUS_CODES = (401, 408, 429, 499)
-"""401 is there since the next token may be a good one."""
+_PERMANENT_ERRORS = (
+    grpc.StatusCode.FAILED_PRECONDITION,
+    grpc.StatusCode.INVALID_ARGUMENT,
+    grpc.StatusCode.NOT_FOUND,
+    grpc.StatusCode.PERMISSION_DENIED,
+    grpc.StatusCode.UNIMPLEMENTED,
+)
+"""A bad token isn't one of them, since the next may be good."""
 
 LIMITS = _sender.Limits(
     max_delay=timedelta(0),
@@ -50,50 +73,69 @@ LIMITS = _sender.Limits(
 a dead-letter topic, and it can be told to keep messages for up to 31 days."""
 
 
-class _Api:
-    """Calls Pub/Sub, or its emulator."""
+async def _get_token(get_token: TokenGetter) -> str:
+    try:
+        token = await get_token()
+    except Exception as error:
+        raise _worker.TemporaryError(
+            f'Failed to get an access token: {error!r}', may_have_arrived=False
+        ) from error
+    return token
+
+
+class _TimeoutError(_worker.TemporaryError):
+    """Pub/Sub was asked, and didn't answer in time."""
+
+
+class _Subscription:
+    """Calls Pub/Sub for one subscription, over gRPC.
+
+    Unlike its REST API, that lets it know when a pull is cut off.  It would otherwise
+    give the next messages to a pull that nobody listens to.
+    """
 
     def __init__(
         self,
-        http_client: httpx.AsyncClient,
+        channel: grpc.aio.Channel,
         get_token: TokenGetter,
-        api_url: str,
+        path: str,
     ) -> None:
-        self._http_client = http_client
         self._get_token = get_token
-        self._api_url = api_url
+        self._path = path
+        self._client = pubsub_v1.SubscriberAsyncClient(
+            transport=_SubscriberTransport(channel=channel)
+        )
 
-    async def _get_headers(self) -> dict[str, str]:
-        try:
-            token = await self._get_token()
-        except Exception as error:
-            raise _worker.TemporaryError(
-                f'Failed to get an access token: {error!r}', may_have_arrived=False
-            ) from error
-        return {'Authorization': f'Bearer {token}'}
-
-    async def _post(
-        self, path: str, body: Mapping[str, object], timeout: float
-    ) -> httpx.Response:
+    async def _call(
+        self, method: Callable[..., Awaitable[Any]], timeout: float, **request: object
+    ) -> Any:
+        """
+        Raises:
+            BrokerError: Pub/Sub answered with an error that trying again won't help.
+            _worker.TemporaryError: It couldn't be reached, or is too busy.
+        """
         is_sending = False
         try:
             async with asyncio.timeout(timeout):
-                headers = await self._get_headers()
+                token = await _get_token(self._get_token)
                 is_sending = True
-                response = await self._http_client.post(
-                    f'{self._api_url}/{path}',
-                    headers=headers,
-                    json=body,
-                    timeout=httpx.Timeout(_CALL_TIMEOUT, read=timeout),
+                answer = await method(
+                    subscription=self._path,
+                    **request,
+                    metadata=[('authorization', f'Bearer {token}')],
+                    retry=None,
+                    timeout=timeout,
                 )
-        except TimeoutError as error:
+        except (TimeoutError, google_exceptions.DeadlineExceeded) as error:
+            message = f'Pub/Sub took longer than {timeout} s.'
+            if is_sending:
+                raise _TimeoutError(message, may_have_arrived=True) from error
+            raise _worker.TemporaryError(message, may_have_arrived=False) from error
+        except google_exceptions.GoogleAPICallError as error:
+            if error.grpc_status_code in _PERMANENT_ERRORS:
+                raise _errors.BrokerError(f'Pub/Sub refused: {error}') from error
             raise _worker.TemporaryError(
-                f'Pub/Sub took longer than {timeout} s.', may_have_arrived=is_sending
-            ) from error
-        except httpx.RequestError as error:
-            raise _worker.TemporaryError(
-                f'Failed to call Pub/Sub: {error!r}',
-                may_have_arrived=_http.may_have_arrived(error),
+                f'Failed to call Pub/Sub: {error}', may_have_arrived=True
             ) from error
         except asyncio.CancelledError as error:
             if not _worker.is_cancelled_from_within():
@@ -102,122 +144,92 @@ class _Api:
                 'The call to Pub/Sub was cancelled from within.',
                 may_have_arrived=is_sending,
             ) from error
-        return response
-
-    async def call(
-        self,
-        path: str,
-        body: Mapping[str, object],
-        *,
-        timeout: float,
-    ) -> Any:
-        """
-        Raises:
-            BrokerError: Pub/Sub answered with an error that trying again won't help.
-            _worker.TemporaryError: It couldn't be reached, or is too busy.
-        """
-        response = await self._post(path, body, timeout)
-        status_code = response.status_code
-        if response.is_server_error or status_code in _TEMPORARY_STATUS_CODES:
-            raise _worker.TemporaryError(
-                f'Pub/Sub answered {status_code}.',
-                may_have_arrived=status_code not in (401, 429),
-            )
-        if not response.is_success:
-            raise _errors.BrokerError(
-                f'Pub/Sub answered {status_code}: {response.text}'
-            )
-
-        try:
-            answer = response.json()
-        except ValueError as error:
-            raise _worker.TemporaryError(
-                'Pub/Sub answered with something other than JSON.',
-                may_have_arrived=True,
-            ) from error
         return answer
+
+    async def pull(self, max_messages: int) -> Sequence[pubsub_v1.ReceivedMessage]:
+        received: Sequence[pubsub_v1.ReceivedMessage] = ()
+        try:
+            answer = await self._call(
+                self._client.pull, _PULL_TIMEOUT, max_messages=max_messages
+            )
+            received = answer.received_messages
+        except _TimeoutError:
+            _logger.info('Pub/Sub had no messages for %s s', _PULL_TIMEOUT)
+        return received
+
+    async def acknowledge(self, ack_id: str) -> None:
+        await self._call(self._client.acknowledge, _CALL_TIMEOUT, ack_ids=[ack_id])
+
+    async def set_deadline(self, ack_id: str, wait: timedelta) -> None:
+        await self._call(
+            self._client.modify_ack_deadline,
+            _CALL_TIMEOUT,
+            ack_ids=[ack_id],
+            ack_deadline_seconds=math.ceil(wait.total_seconds()),
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
 class _Lease:
-    api: _Api
-    subscription: str
+    subscription: _Subscription
     message_id: str
     ack_id: str
     published_at: datetime
     delivery: _registry.Delivery
 
-    async def _set_deadline(self, wait: timedelta) -> None:
-        await self.api.call(
-            f'{self.subscription}:modifyAckDeadline',
-            {
-                'ackIds': [self.ack_id],
-                'ackDeadlineSeconds': math.ceil(wait.total_seconds()),
-            },
-            timeout=_CALL_TIMEOUT,
-        )
-
     async def renew(self) -> None:
-        await self._set_deadline(_LEASE)
+        await self.subscription.set_deadline(self.ack_id, _LEASE)
 
     async def acknowledge(self) -> None:
-        await self.api.call(
-            f'{self.subscription}:acknowledge',
-            {'ackIds': [self.ack_id]},
-            timeout=_CALL_TIMEOUT,
-        )
+        await self.subscription.acknowledge(self.ack_id)
 
     async def retry_later(self) -> None:
         # Waiting for as long as it's been doubles the wait each time, and there's no
         # need to know how often that was.
         age = datetime.now(timezone.utc) - self.published_at
-        await self._set_deadline(min(max(age, _SHORTEST_WAIT), _LONGEST_WAIT))
+        wait = min(max(age, _SHORTEST_WAIT), _LONGEST_WAIT)
+        await self.subscription.set_deadline(self.ack_id, wait)
 
     async def give_back(self) -> None:
-        await self._set_deadline(timedelta(0))
+        await self.subscription.set_deadline(self.ack_id, timedelta(0))
 
 
 class _Source:
-    def __init__(self, api: _Api, subscription: str) -> None:
-        self._api = api
+    def __init__(self, subscription: _Subscription) -> None:
         self._subscription = subscription
 
     @property
     def renew_every(self) -> timedelta:
         return _RENEW_EVERY
 
-    def _read(self, received: Mapping[str, Any]) -> _Lease:
-        message = received['message']
+    def _read(self, received: pubsub_v1.ReceivedMessage) -> _Lease:
         return _Lease(
-            api=self._api,
             subscription=self._subscription,
-            message_id=message['messageId'],
-            ack_id=received['ackId'],
-            published_at=datetime.fromisoformat(message['publishTime']),
+            message_id=received.message.message_id,
+            ack_id=received.ack_id,
+            # It's annotated as the message type that it's sent as.
+            published_at=cast(datetime, received.message.publish_time),
             delivery=_registry.Delivery(
-                body=base64.b64decode(message.get('data', '')),
-                count=received.get('deliveryAttempt') or None,
+                body=received.message.data,
+                count=received.delivery_attempt or None,
             ),
         )
 
     async def pull(self, max_messages: int) -> Sequence[_Lease]:
-        response = await self._api.call(
-            f'{self._subscription}:pull',
-            {'maxMessages': max_messages},
-            timeout=_PULL_TIMEOUT,
-        )
-        return [self._read(x) for x in response.get('receivedMessages', [])]
+        return [self._read(x) for x in await self._subscription.pull(max_messages)]
 
 
 @contextlib.asynccontextmanager
-async def _open_http_client(
-    http_client: httpx.AsyncClient | None,
-) -> AsyncIterator[httpx.AsyncClient]:
-    if http_client is not None:
-        yield http_client
+async def _open_channel(
+    channel: grpc.aio.Channel | None,
+) -> AsyncIterator[grpc.aio.Channel]:
+    if channel is not None:
+        yield channel
     else:
-        async with httpx.AsyncClient() as own_client:
-            yield own_client
+        async with grpc.aio.secure_channel(
+            _HOST, grpc.ssl_channel_credentials(), options=_CHANNEL_OPTIONS
+        ) as own_channel:
+            yield own_channel
 
 
 async def pull(
@@ -228,8 +240,7 @@ async def pull(
     stop: asyncio.Event,
     max_concurrent: int,
     drain_timeout: timedelta = timedelta(seconds=20),
-    http_client: httpx.AsyncClient | None = None,
-    api_url: str = _API_URL,
+    channel: grpc.aio.Channel | None = None,
 ) -> None:
     """Runs messages from a subscription until it's told to stop.
 
@@ -253,16 +264,16 @@ async def pull(
         stop: Set it to stop, such as with :func:`aioq.stop_on_signals`.
         max_concurrent: How many tasks may run at once.
         drain_timeout: How long tasks may take to finish after ``stop``.
-        http_client: The client to call Pub/Sub with, if not one of its own.
-        api_url: Another address for Pub/Sub, such as its emulator's.
+        channel: The gRPC channel to call Pub/Sub on, if not one of its own.  For its
+            emulator, that's ``grpc.aio.insecure_channel('localhost:8085')``.
 
     Raises:
         BrokerError: Pub/Sub refused to give any messages.  What was running has
             ended by then, as after ``stop``.
     """
-    async with _open_http_client(http_client) as client:
+    async with _open_channel(channel) as open_channel:
         await _worker.work(
-            _Source(_Api(client, get_token, api_url), subscription),
+            _Source(_Subscription(open_channel, get_token, subscription)),
             handler,
             stop=stop,
             max_concurrent=max_concurrent,
@@ -271,7 +282,7 @@ async def pull(
 
 
 class Sender:
-    """Puts messages on one topic.
+    """Puts messages on one topic, over Pub/Sub's REST API.
 
     It's an async context manager, which closes its connections at the end.
     """
@@ -297,11 +308,9 @@ class Sender:
                 can share one, and whoever made it closes it.
             api_url: Another address for Pub/Sub, such as its emulator's.
         """
-        self._topic = topic
+        self._url = f'{api_url}/{topic}:publish'
         self._limits = limits
-        self._http_client = http_client or httpx.AsyncClient()
-        self._owns_http_client = http_client is None
-        self._api = _Api(self._http_client, get_token, api_url)
+        self._api = _http.SendingApi('Pub/Sub', get_token, http_client)
 
     @property
     def limits(self) -> _sender.Limits:
@@ -316,8 +325,7 @@ class Sender:
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        if self._owns_http_client:
-            await self._http_client.aclose()
+        await self._api.aclose()
 
     async def send(self, dispatch: _sender.Dispatch) -> None:
         """
@@ -325,15 +333,4 @@ class Sender:
             SendError: Pub/Sub couldn't be reached, or answered with an error.
         """
         message = {'data': base64.b64encode(dispatch.body).decode()}
-        try:
-            await self._api.call(
-                f'{self._topic}:publish',
-                {'messages': [message]},
-                timeout=_CALL_TIMEOUT,
-            )
-        except _worker.TemporaryError as error:
-            raise _errors.SendError(
-                str(error), may_be_queued=error.may_have_arrived
-            ) from error
-        except _errors.BrokerError as error:
-            raise _errors.SendError(str(error), may_be_queued=False) from error
+        await self._api.post(self._url, {'messages': [message]})
