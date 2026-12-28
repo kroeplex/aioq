@@ -39,8 +39,11 @@ class FakePubSub:
         self._next_id = 0
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.failures: list[httpx.Response | Exception] = []
-        self.fail_next: dict[str, httpx.Response] = {}
-        self.delays: dict[str, float] = {}
+        self.fail_next: dict[str, list[httpx.Response]] = {}
+        self.hold_pulls_for = 0.2
+        self.requests: set[asyncio.Task[httpx.Response]] = set()
+        self.delays: dict[str, float | list[float]] = {}
+        """How long to take over each method: always, or for the next few requests."""
         self.delivered_count = 0
         self.delivery_attempt = 0
 
@@ -76,7 +79,7 @@ class FakePubSub:
 
     async def _pull(self, body: dict[str, Any]) -> dict[str, Any]:
         assert body['maxMessages'] > 0
-        give_up_at = time.monotonic() + 0.2
+        give_up_at = time.monotonic() + self.hold_pulls_for
         received = self._take(body['maxMessages'])
         while not received and time.monotonic() < give_up_at:
             await asyncio.sleep(0.001)
@@ -93,7 +96,10 @@ class FakePubSub:
 
     def _acknowledge(self, body: dict[str, Any]) -> dict[str, Any]:
         for ack_id in body['ackIds']:
-            self._messages.pop(int(ack_id.split('/')[0]), None)
+            key = int(ack_id.split('/')[0])
+            # Google only says that an older delivery's may work, so here it doesn't.
+            if key in self._messages and self._messages[key].ack_ids[-1] == ack_id:
+                del self._messages[key]
         return {}
 
     def _modify(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -107,20 +113,31 @@ class FakePubSub:
         return {}
 
     async def _handle(self, request: httpx.Request) -> httpx.Response:
+        """Serves a request to its end, even if whoever sent it hangs up."""
+        serving = asyncio.create_task(self._serve(request))
+        self.requests.add(serving)
+        serving.add_done_callback(self.requests.discard)
+        return await asyncio.shield(serving)
+
+    async def _serve(self, request: httpx.Request) -> httpx.Response:
         assert request.headers['Authorization'] == 'Bearer access-token'
         path, method = request.url.path.removeprefix('/v1/').split(':')
         assert path == (TOPIC if method == 'publish' else SUBSCRIPTION)
         body = json.loads(request.content)
         self.calls.append((method, body))
-        await asyncio.sleep(self.delays.get(method, 0))
+        delays = self.delays.get(method, 0)
+        if isinstance(delays, list):
+            await asyncio.sleep(delays.pop(0) if delays else 0)
+        else:
+            await asyncio.sleep(delays)
         response = httpx.Response(200)
         if self.failures:
             failure = self.failures.pop(0)
             if isinstance(failure, Exception):
                 raise failure
             response = failure
-        elif method in self.fail_next:
-            response = self.fail_next.pop(method)
+        elif self.fail_next.get(method):
+            response = self.fail_next[method].pop(0)
         elif method == 'pull':
             response = httpx.Response(200, json=await self._pull(body))
         elif method == 'publish':
@@ -138,3 +155,8 @@ class FakePubSub:
     def put(self, body: bytes, *, age: timedelta = timedelta(0)) -> None:
         self._publish({'messages': [{'data': base64.b64encode(body).decode()}]})
         self._messages[self._next_id].published_at -= age
+
+    def take_back(self) -> None:
+        """Lets every message be delivered again, as if its deadline had passed."""
+        for stored in self._messages.values():
+            stored.available_at = 0.0

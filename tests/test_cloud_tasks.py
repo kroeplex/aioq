@@ -198,6 +198,15 @@ class Test_Sender__send:
                 await sender.send(_make_dispatch())
         assert raised.value.may_be_queued is may_be_queued
 
+    async def test__no_token(self) -> None:
+        async def get_token() -> str:
+            raise RuntimeError('No metadata server.')
+
+        async with FakeCloudTasks().make_sender(get_token=get_token) as sender:
+            with pytest.raises(aioq.SendError, match='No metadata server') as raised:
+                await sender.send(_make_dispatch())
+        assert not raised.value.may_be_queued
+
     async def test__http_client(self, mocker: pytest_mock.MockerFixture) -> None:
         """It closes its own, and leaves open one that it was given to share."""
         cloud_tasks = FakeCloudTasks()

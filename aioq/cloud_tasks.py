@@ -22,6 +22,7 @@ import http
 import httpx
 import math
 from . import _errors
+from . import _http
 from . import _registry
 from . import _sender
 from collections.abc import Awaitable
@@ -162,17 +163,24 @@ class Sender:
         Raises:
             SendError: Cloud Tasks couldn't be reached, or answered with an error.
         """
-        headers = {'Authorization': f'Bearer {await self._get_token()}'}
+        try:
+            token = await self._get_token()
+        except Exception as error:
+            raise _errors.SendError(
+                f'Failed to get an access token: {error!r}', may_be_queued=False
+            ) from error
+
+        headers = {'Authorization': f'Bearer {token}'}
         try:
             response = await self._http_client.post(
                 self._tasks_url,
                 headers=headers,
                 json={'task': self._make_task(dispatch)},
             )
-        except httpx.TransportError as error:
+        except httpx.RequestError as error:
             raise _errors.SendError(
                 f'Failed to call Cloud Tasks: {error!r}',
-                may_be_queued=not isinstance(error, httpx.ConnectError),
+                may_be_queued=_http.may_have_arrived(error),
             ) from error
 
         if not response.is_success:

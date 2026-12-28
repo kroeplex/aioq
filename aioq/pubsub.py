@@ -6,6 +6,7 @@ import contextlib
 import httpx
 import math
 from . import _errors
+from . import _http
 from . import _registry
 from . import _sender
 from . import _worker
@@ -28,16 +29,16 @@ _API_URL = 'https://pubsub.googleapis.com/v1'
 
 _LEASE = timedelta(seconds=60)
 _RENEW_EVERY = timedelta(seconds=20)
-_RENEW_FIRST_AFTER = timedelta(seconds=5)
-"""A subscription's own deadline applies until then, which is 10 s unless it's changed, and
-can't be less."""
 
 _LONGEST_WAIT = timedelta(seconds=600)
 _SHORTEST_WAIT = timedelta(seconds=10)
 
-_REQUEST_TIMEOUT = 10.0
-_PULL_TIMEOUT = httpx.Timeout(_REQUEST_TIMEOUT, read=120.0)
+_CALL_TIMEOUT = 10.0
+_PULL_TIMEOUT = 120.0
 """A pull is held open for a while when there's nothing to deliver."""
+
+_TEMPORARY_STATUS_CODES = (401, 408, 429, 499)
+"""401 is there since the next token may be a good one."""
 
 LIMITS = _sender.Limits(
     max_delay=timedelta(0),
@@ -62,35 +63,83 @@ class _Api:
         self._get_token = get_token
         self._api_url = api_url
 
-    async def call(self, path: str, body: Mapping[str, object], **options: Any) -> Any:
+    async def _get_headers(self) -> dict[str, str]:
+        try:
+            token = await self._get_token()
+        except (Exception, asyncio.CancelledError) as error:
+            if isinstance(error, asyncio.CancelledError) and (
+                not _worker.is_cancelled_from_within()
+            ):
+                raise
+            raise _worker.TemporaryError(
+                f'Failed to get an access token: {error!r}', may_have_arrived=False
+            ) from error
+        return {'Authorization': f'Bearer {token}'}
+
+    async def _post(
+        self, path: str, body: Mapping[str, object], timeout: float
+    ) -> httpx.Response:
+        is_sending = False
+        try:
+            async with asyncio.timeout(timeout):
+                headers = await self._get_headers()
+                is_sending = True
+                response = await self._http_client.post(
+                    f'{self._api_url}/{path}',
+                    headers=headers,
+                    json=body,
+                    timeout=httpx.Timeout(_CALL_TIMEOUT, read=timeout),
+                )
+        except TimeoutError as error:
+            raise _worker.TemporaryError(
+                f'Pub/Sub took longer than {timeout} s.', may_have_arrived=is_sending
+            ) from error
+        except httpx.RequestError as error:
+            raise _worker.TemporaryError(
+                f'Failed to call Pub/Sub: {error!r}',
+                may_have_arrived=_http.may_have_arrived(error),
+            ) from error
+        return response
+
+    async def call(
+        self,
+        path: str,
+        body: Mapping[str, object],
+        *,
+        timeout: float,
+    ) -> Any:
         """
         Raises:
             BrokerError: Pub/Sub answered with an error that trying again won't help.
             _worker.TemporaryError: It couldn't be reached, or is too busy.
         """
-        try:
-            response = await self._http_client.post(
-                f'{self._api_url}/{path}',
-                headers={'Authorization': f'Bearer {await self._get_token()}'},
-                json=body,
-                **options,
+        response = await self._post(path, body, timeout)
+        status_code = response.status_code
+        if response.is_server_error or status_code in _TEMPORARY_STATUS_CODES:
+            raise _worker.TemporaryError(
+                f'Pub/Sub answered {status_code}.',
+                may_have_arrived=status_code not in (401, 429),
             )
-        except httpx.TransportError as error:
-            raise _worker.TemporaryError(f'{type(error).__name__}: {error}') from error
-
-        if response.is_server_error or response.status_code in (408, 429):
-            raise _worker.TemporaryError(f'Pub/Sub answered {response.status_code}.')
         if not response.is_success:
             raise _errors.BrokerError(
-                f'Pub/Sub answered {response.status_code}: {response.text}'
+                f'Pub/Sub answered {status_code}: {response.text}'
             )
-        return response.json()
+
+        try:
+            answer = response.json()
+        except ValueError as error:
+            raise _worker.TemporaryError(
+                'Pub/Sub answered with something other than JSON.',
+                may_have_arrived=True,
+            ) from error
+        return answer
 
 
 @dataclass(frozen=True, kw_only=True)
 class _Lease:
     api: _Api
     subscription: str
+    message_id: str
     ack_id: str
     published_at: datetime
     delivery: _registry.Delivery
@@ -102,6 +151,7 @@ class _Lease:
                 'ackIds': [self.ack_id],
                 'ackDeadlineSeconds': math.ceil(wait.total_seconds()),
             },
+            timeout=_CALL_TIMEOUT,
         )
 
     async def renew(self) -> None:
@@ -109,7 +159,9 @@ class _Lease:
 
     async def acknowledge(self) -> None:
         await self.api.call(
-            f'{self.subscription}:acknowledge', {'ackIds': [self.ack_id]}
+            f'{self.subscription}:acknowledge',
+            {'ackIds': [self.ack_id]},
+            timeout=_CALL_TIMEOUT,
         )
 
     async def retry_later(self) -> None:
@@ -128,10 +180,6 @@ class _Source:
         self._subscription = subscription
 
     @property
-    def renew_first_after(self) -> timedelta:
-        return _RENEW_FIRST_AFTER
-
-    @property
     def renew_every(self) -> timedelta:
         return _RENEW_EVERY
 
@@ -140,6 +188,7 @@ class _Source:
         return _Lease(
             api=self._api,
             subscription=self._subscription,
+            message_id=message['messageId'],
             ack_id=received['ackId'],
             published_at=datetime.fromisoformat(message['publishTime']),
             delivery=_registry.Delivery(
@@ -164,7 +213,7 @@ async def _open_http_client(
     if http_client is not None:
         yield http_client
     else:
-        async with httpx.AsyncClient(timeout=_REQUEST_TIMEOUT) as own_client:
+        async with httpx.AsyncClient() as own_client:
             yield own_client
 
 
@@ -183,7 +232,15 @@ async def pull(
 
     Once ``stop`` is set, it asks for no more messages, lets what's running finish, and
     cancels what hasn't after ``drain_timeout``.  Those messages go back to Pub/Sub for
-    someone else to run at once.  The platform has to give the process longer than that.
+    someone else to run at once.  The last steps after that take up to 5 seconds more,
+    and the platform has to give the process longer than both.
+
+    It carries on through outages of Pub/Sub, and when ``get_token`` raises.
+
+    Set the subscription up without a retry policy, since the wait before another try is
+    set here.  A dead-letter topic takes a message away after 100 deliveries at most, and
+    5 by default, without :class:`aioq.Registry`'s ``on_failure`` hearing of it.  So it's
+    only a guard against tasks that kill the process, and needs a high limit.
 
     Args:
         handler: What runs a delivery: :meth:`aioq.Registry.handle`, or a wrapper.
@@ -239,7 +296,7 @@ class Sender:
         """
         self._topic = topic
         self._limits = limits
-        self._http_client = http_client or httpx.AsyncClient(timeout=_REQUEST_TIMEOUT)
+        self._http_client = http_client or httpx.AsyncClient()
         self._owns_http_client = http_client is None
         self._api = _Api(self._http_client, get_token, api_url)
 
@@ -266,11 +323,14 @@ class Sender:
         """
         message = {'data': base64.b64encode(dispatch.body).decode()}
         try:
-            await self._api.call(f'{self._topic}:publish', {'messages': [message]})
+            await self._api.call(
+                f'{self._topic}:publish',
+                {'messages': [message]},
+                timeout=_CALL_TIMEOUT,
+            )
         except _worker.TemporaryError as error:
             raise _errors.SendError(
-                str(error),
-                may_be_queued=not isinstance(error.__cause__, httpx.ConnectError),
+                str(error), may_be_queued=error.may_have_arrived
             ) from error
         except _errors.BrokerError as error:
             raise _errors.SendError(str(error), may_be_queued=False) from error
