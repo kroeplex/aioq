@@ -135,8 +135,13 @@ async def _run_task(
 
     try:
         with _attempt.set_current_attempt(attempt):
-            async with asyncio.timeout(spec.timeout.total_seconds()):
+            async with asyncio.timeout(spec.timeout.total_seconds()) as timeout:
                 await spec.func(*arguments.args, **arguments.kwargs)
+        # A task that cleans up and then returns may not have done its work.
+        if is_being_cancelled():
+            raise asyncio.CancelledError
+        if timeout.expired():
+            raise TimeoutError(f'The task ran for longer than {spec.timeout}.')
     except asyncio.CancelledError as error:
         if is_being_cancelled():
             raise

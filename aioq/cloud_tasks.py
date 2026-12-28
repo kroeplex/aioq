@@ -21,7 +21,7 @@ import base64
 import http
 import httpx
 import math
-from . import _errors
+from . import _http
 from . import _registry
 from . import _sender
 from collections.abc import Awaitable
@@ -40,8 +40,6 @@ _ANSWER_MARGIN = timedelta(seconds=30)
 
 _MAX_DEADLINE = timedelta(minutes=30)
 _MIN_DEADLINE = timedelta(seconds=15)
-
-_REQUEST_TIMEOUT = 10.0
 
 LIMITS = _sender.Limits(
     max_timeout=_MAX_DEADLINE - _ANSWER_MARGIN,
@@ -72,14 +70,6 @@ def _format_seconds(duration: timedelta) -> str:
     return f'{math.ceil(duration.total_seconds())}s'
 
 
-def _get_error_message(response: httpx.Response) -> str:
-    try:
-        message = str(response.json()['error']['message'])
-    except KeyError, TypeError, ValueError:
-        message = response.reason_phrase
-    return message
-
-
 class Sender:
     """Puts messages on one Cloud Tasks queue."""
 
@@ -105,15 +95,14 @@ class Sender:
                 as :func:`aioq.google.make_token_getter` does.
             limits: What Cloud Tasks can do, if that has changed.
             http_client: The client to call Cloud Tasks with, if not one of its own.
-                Senders can share one, and whoever made it closes it.
+                Senders can share one, and whoever made it closes it.  Sending is given
+                up after 10 seconds, whatever the client allows.
         """
         self._tasks_url = f'{_API_URL}/{queue_path}/tasks'
         self._url = url
         self._id_token = id_token
-        self._get_token = get_token
         self._limits = limits
-        self._http_client = http_client or httpx.AsyncClient(timeout=_REQUEST_TIMEOUT)
-        self._owns_http_client = http_client is None
+        self._api = _http.SendingApi('Cloud Tasks', get_token, http_client)
 
     @property
     def limits(self) -> _sender.Limits:
@@ -128,8 +117,7 @@ class Sender:
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        if self._owns_http_client:
-            await self._http_client.aclose()
+        await self._api.aclose()
 
     def _make_task(self, dispatch: _sender.Dispatch) -> dict[str, object]:
         request: dict[str, object] = {
@@ -160,21 +148,9 @@ class Sender:
     async def send(self, dispatch: _sender.Dispatch) -> None:
         """
         Raises:
-            SendError: Cloud Tasks answered with an error.
-            httpx.TransportError: Cloud Tasks couldn't be reached or didn't answer.  The
-                message may be queued all the same.
+            SendError: Cloud Tasks couldn't be reached, or answered with an error.
         """
-        response = await self._http_client.post(
-            self._tasks_url,
-            headers={'Authorization': f'Bearer {await self._get_token()}'},
-            json={'task': self._make_task(dispatch)},
-        )
-        if not response.is_success:
-            raise _errors.SendError(
-                f'Cloud Tasks answered {response.status_code}: '
-                f'{_get_error_message(response)}',
-                may_be_queued=response.is_server_error,
-            )
+        await self._api.post(self._tasks_url, {'task': self._make_task(dispatch)})
 
 
 class PushFormat:

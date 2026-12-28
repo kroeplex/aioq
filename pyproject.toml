@@ -13,6 +13,7 @@ classifiers = ['Private :: Do Not Upload']
 [project.optional-dependencies]
 cloud-tasks = ['httpx (>=0.28)']
 fastapi = ['fastapi (>=0.115)']
+pubsub = ['google-cloud-pubsub (>=2.28)', 'httpx (>=0.28)']
 google = ['cryptography', 'google-auth[requests] (>=2.40)', 'httpx (>=0.28)']
 
 [tool.poetry.group.dev.dependencies]
@@ -20,6 +21,7 @@ black = '*'
 cryptography = '*'
 fastapi = '*'
 google-auth = { extras = ['requests'], version = '*' }
+google-cloud-pubsub = '*'
 httpx = '*'
 isort = { extras = ['colors'], version = '*' }
 mypy = '*'
@@ -29,6 +31,8 @@ pytest-asyncio = '*'
 pytest-mock = '*'
 pytest-randomly = '*'
 pytest-timeout = '*'
+types-grpcio = '*'
+types-protobuf = '*'
 types-requests = '*'
 
 [build-system]

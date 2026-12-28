@@ -9,6 +9,10 @@ class ArgumentsError(AioqError, ValueError):
     """
 
 
+class BrokerError(AioqError):
+    """The broker didn't do what it was asked."""
+
+
 class DirectCallError(AioqError, RuntimeError):
     """A task was called directly, where direct calls aren't allowed."""
 
@@ -21,8 +25,8 @@ class NewerFormatError(AioqError):
     """A message was written by a version of aioq whose format this one can't read."""
 
 
-class SendError(AioqError):
-    """The broker answered that it didn't take a message."""
+class SendError(BrokerError):
+    """The broker couldn't be reached, or didn't take a message."""
 
     def __init__(self, message: str, *, may_be_queued: bool) -> None:
         super().__init__(message)

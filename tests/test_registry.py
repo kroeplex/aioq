@@ -1,5 +1,6 @@
 import aioq
 import asyncio
+import contextlib
 import logging
 import pydantic
 import pytest
@@ -264,6 +265,26 @@ class Test_Registry__handle:
         body = _messages.make_body(sent_ago=6 * HOUR)
         assert await registry.handle(_deliver(body)) is aioq.Outcome.FAILED
         assert isinstance(app.failures[0].error, ConnectionError)
+
+    async def test__cleans_up_and_returns_when_cancelled(self, app: App) -> None:
+        """It may not have done its work, so that isn't taken for success."""
+
+        async def behave() -> None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.Event().wait()
+
+        app.behave = behave
+        run = asyncio.create_task(
+            app.make_registry().handle(_deliver(_messages.make_body()))
+        )
+        await asyncio.sleep(0.01)
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+
+        registry = app.make_registry(timeout=timedelta(milliseconds=10))
+        outcome = await registry.handle(_deliver(_messages.make_body()))
+        assert outcome is aioq.Outcome.RETRY
 
     async def test__cancelled_from_within(self, app: App) -> None:
         async def cancel_itself() -> None:

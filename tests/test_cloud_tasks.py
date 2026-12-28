@@ -181,6 +181,32 @@ class Test_Sender__send:
                 await sender.send(_make_dispatch())
         assert raised.value.may_be_queued is may_be_queued
 
+    @pytest.mark.parametrize(
+        ('error', 'may_be_queued'),
+        [
+            (httpx.ConnectError('No route.'), False),
+            (httpx.ReadTimeout('Too slow.'), True),
+        ],
+    )
+    async def test__no_answer(self, error: Exception, may_be_queued: bool) -> None:
+        async def fail(request: httpx.Request) -> httpx.Response:
+            raise error
+
+        http_client = httpx.AsyncClient(transport=httpx.MockTransport(fail))
+        async with FakeCloudTasks().make_sender(http_client=http_client) as sender:
+            with pytest.raises(aioq.SendError) as raised:
+                await sender.send(_make_dispatch())
+        assert raised.value.may_be_queued is may_be_queued
+
+    async def test__no_token(self) -> None:
+        async def get_token() -> str:
+            raise RuntimeError('No metadata server.')
+
+        async with FakeCloudTasks().make_sender(get_token=get_token) as sender:
+            with pytest.raises(aioq.SendError, match='No metadata server') as raised:
+                await sender.send(_make_dispatch())
+        assert not raised.value.may_be_queued
+
     async def test__http_client(self, mocker: pytest_mock.MockerFixture) -> None:
         """It closes its own, and leaves open one that it was given to share."""
         cloud_tasks = FakeCloudTasks()
