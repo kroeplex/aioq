@@ -45,10 +45,8 @@ LIMITS = _sender.Limits(
     max_timeout=_MAX_DEADLINE - _ANSWER_MARGIN,
     max_delay=timedelta(days=30),
     max_retention=timedelta(days=30, hours=12),  # It drops a message after 31 days.
-    # Google's documentation says 100 KB in one place and 1 MiB in another.  Some of it
-    # goes on the task's own fields.
-    max_bytes=98_000,
-    counts_deliveries=True,
+    # It takes 1 MiB in all.  Google's documentation also says 100 KB, which isn't so.
+    max_bytes=1_000_000,
 )
 
 
@@ -80,6 +78,8 @@ class Sender:
         url: str,
         id_token: IdToken | None,
         get_token: Callable[[], Awaitable[str]],
+        min_backoff: timedelta = timedelta(seconds=10),
+        max_backoff: timedelta = timedelta(minutes=10),
         limits: _sender.Limits = LIMITS,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
@@ -93,15 +93,33 @@ class Sender:
             get_token: Gets an access token to call Cloud Tasks with.  It's called for
                 each message, so it should keep the token until that's about to expire,
                 as :func:`aioq.google.make_token_getter` does.
+            min_backoff: How long Cloud Tasks waits before it tries a message again, at
+                least a second.  The wait then doubles each time.  The queue's own retry
+                settings don't apply to these messages.
+            max_backoff: How long that wait gets, at most.
             limits: What Cloud Tasks can do, if that has changed.
             http_client: The client to call Cloud Tasks with, if not one of its own.
                 Senders can share one, and whoever made it closes it.  Sending is given
                 up after 10 seconds, whatever the client allows.
         """
+        if not timedelta(seconds=1) <= min_backoff <= max_backoff:
+            raise ValueError(
+                '`min_backoff` has to be at least a second, and at most `max_backoff`.'
+            )
+
         self._tasks_url = f'{_API_URL}/{queue_path}/tasks'
         self._url = url
         self._id_token = id_token
         self._limits = limits
+        self._retry_config = {
+            # Past its own limit, Cloud Tasks would drop the message and tell nobody.
+            # When to give up is for the receiver to say.
+            'maxAttempts': -1,
+            # Without these, it would take its defaults, and not what the queue has.
+            'minBackoff': _format_seconds(min_backoff),
+            'maxBackoff': _format_seconds(max_backoff),
+            'maxDoublings': 16,
+        }
         self._api = _http.SendingApi('Cloud Tasks', get_token, http_client)
 
     @property
@@ -136,9 +154,7 @@ class Sender:
         task: dict[str, object] = {
             'httpRequest': request,
             'dispatchDeadline': _format_seconds(deadline),
-            # Past its own limit, Cloud Tasks would drop the message and tell nobody.
-            # When to give up is for the receiver to say.
-            'retryConfig': {'maxAttempts': -1},
+            'retryConfig': self._retry_config,
         }
         if dispatch.due_at is not None:
             due_at = dispatch.due_at.astimezone(timezone.utc)

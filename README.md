@@ -4,8 +4,9 @@
 
 > [!NOTE]
 > aioq is being built, following [this design](docs/issues/0001.md), and isn't ready to use. So far it
-> has an in-memory broker, one for Google Cloud Tasks and one for pulling from Google Pub/Sub. The last
-> has run on Google's emulator, and neither against the real thing. The `aioq` package on PyPI is an unrelated project.
+> has an in-memory broker, one for Google Cloud Tasks and one for pulling from Google Pub/Sub. Sending
+> to Cloud Tasks has been tried for real, and pulling only on Google's emulator. The `aioq` package on
+> PyPI is an unrelated project.
 
 The aim is a small library in which:
 

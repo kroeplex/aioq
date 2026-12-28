@@ -113,9 +113,34 @@ class Test_Sender__send:
                     },
                 },
                 'dispatchDeadline': '330s',
-                'retryConfig': {'maxAttempts': -1},
+                'retryConfig': {
+                    'maxAttempts': -1,
+                    'minBackoff': '10s',
+                    'maxBackoff': '600s',
+                    'maxDoublings': 16,
+                },
             }
         ]
+
+    async def test__backoff(self) -> None:
+        cloud_tasks = FakeCloudTasks()
+        async with cloud_tasks.make_sender(
+            min_backoff=timedelta(milliseconds=1500), max_backoff=timedelta(hours=1)
+        ) as sender:
+            await sender.send(_make_dispatch())
+        assert cloud_tasks.tasks[0]['retryConfig'] == {
+            'maxAttempts': -1,
+            'minBackoff': '2s',
+            'maxBackoff': '3600s',
+            'maxDoublings': 16,
+        }
+
+    @pytest.mark.parametrize(
+        'min_backoff', [timedelta(seconds=0.9), timedelta(minutes=11)]
+    )
+    def test__impossible_backoff(self, min_backoff: timedelta) -> None:
+        with pytest.raises(ValueError, match='min_backoff'):
+            FakeCloudTasks().make_sender(min_backoff=min_backoff)
 
     async def test__without_id_token(self) -> None:
         cloud_tasks = FakeCloudTasks()
@@ -293,11 +318,11 @@ class Test_cloud_tasks:
             for call, delay in [
                 (keep_trying.bind(), timedelta(days=11)),
                 (take_long.bind('a'), timedelta(0)),
-                (take_text.bind('a' * 100_000), timedelta(0)),
+                (take_text.bind('a' * 1_000_000), timedelta(0)),
                 (take_text.bind('a'), timedelta(days=31)),
             ]:
                 with pytest.raises(aioq.UnsupportedError):
                     await client.send(call, delay=delay)
-            await client.send(take_text.bind('a' * 90_000), delay=timedelta(days=30))
+            await client.send(take_text.bind('a' * 990_000), delay=timedelta(days=30))
             await client.send(keep_trying.bind(), delay=timedelta(days=10))
         assert len(cloud_tasks.tasks) == 2
